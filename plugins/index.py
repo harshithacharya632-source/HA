@@ -2,7 +2,7 @@
 # Subscribe YouTube Channel For Amazing Bot @Tech_VJ
 # Ask Doubt on telegram @KingVJ01
 
-import logging, re, asyncio
+import logging, re, asyncio, os, time
 from utils import temp
 from info import ADMINS
 from pyrogram import Client, filters, enums
@@ -15,6 +15,12 @@ from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 lock = asyncio.Lock()
+
+# Short rest after every media file while indexing, so the database and the bot's other work
+# (searches, buttons) always get their turn. 0 = no rest. Change with the INDEX_PAUSE variable.
+INDEX_PAUSE = float(os.environ.get("INDEX_PAUSE", "0.05"))
+# The progress message is edited at most once per this many seconds (Telegram limits edits).
+PROGRESS_EVERY_S = 4
 
 @Client.on_callback_query(filters.regex(r'^index'))
 async def index_files(bot, query):
@@ -146,12 +152,14 @@ async def index_files_to_db(lst_msg_id, chat, msg, bot):
         try:
             current = temp.CURRENT
             temp.CANCEL = False
+            last_edit = 0.0
             async for message in bot.iter_messages(chat, lst_msg_id, temp.CURRENT):
                 if temp.CANCEL:
                     await msg.edit(f"Successfully Cancelled!!\n\nSaved <code>{total_files}</code> files to dataBase!\nDuplicate Files Skipped: <code>{duplicate}</code>\nDeleted Messages Skipped: <code>{deleted}</code>\nNon-Media messages skipped: <code>{no_media + unsupported}</code>(Unsupported Media - `{unsupported}` )\nErrors Occurred: <code>{errors}</code>")
                     break
                 current += 1
-                if current % 30 == 0:
+                if time.monotonic() - last_edit >= PROGRESS_EVERY_S:
+                    last_edit = time.monotonic()
                     can = [[InlineKeyboardButton('Cancel', callback_data='index_cancel')]]
                     reply = InlineKeyboardMarkup(can)
                     try:
@@ -176,6 +184,8 @@ async def index_files_to_db(lst_msg_id, chat, msg, bot):
                     continue
                 media.caption = message.caption
                 aynav, vnay = await save_file(media)
+                if INDEX_PAUSE:
+                    await asyncio.sleep(INDEX_PAUSE)
                 if aynav:
                     total_files += 1
                 elif vnay == 0:
