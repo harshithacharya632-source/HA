@@ -107,27 +107,37 @@ except Exception as e:
     print(f"[startup] warn_if_name_index_is_unique() failed: {e}")
 
 
-async def save_file(media):
-    """Save file in the database."""
-    
-    file_id = unpack_new_file_id(media.file_id)
-    file_name = clean_file_name(media.file_name)
-    
-    file = {
-        'file_id': file_id,
-        'file_name': file_name,
-        'file_size': media.file_size,
-        'caption': media.caption.html if media.caption else None
-    }
+# A duplicate check / insert slower than this is printed in the log, so a missing index or an
+# overloaded database cluster is visible ("[files] slow ...").
+SLOW_SAVE_S = 1.5
 
-    if is_file_already_saved(file_id, file_name, media.file_size):
+
+def _save_file_sync(file, file_id, file_name, file_size):
+    """The BLOCKING part of save_file(): duplicate check + insert (plain pymongo calls).
+
+    It must only ever run in a DB_EXECUTOR worker thread. save_file() used to run these calls
+    directly inside `async def`, so while Mongo answered (each file = several round trips, and a
+    duplicate check over a big collection can take seconds) the WHOLE bot was frozen: no search,
+    no button, no message was handled - the reason the bot answered after 30 s while /index ran.
+    """
+    started = time.perf_counter()
+    already = is_file_already_saved(file_id, file_name, file_size)
+    took = time.perf_counter() - started
+    if took >= SLOW_SAVE_S:
+        print(f"[files] slow duplicate check: {took:.1f}s for {file_name} "
+              f"(the file collections probably have no index for file_id / file_name+file_size)")
+    if already:
         return False, 0
 
     # First file database with space first (1st, 2nd, 3rd ...); a full / unreachable one is skipped.
     for i in file_pool.write_order():
+        started = time.perf_counter()
         try:
             file_cols[i].insert_one(dict(file))
             file_pool.ok(i)
+            took = time.perf_counter() - started
+            if took >= SLOW_SAVE_S:
+                print(f"[files] slow insert: {took:.1f}s on database #{i + 1} ({file_hosts[i]})")
             print(f"{file_name} is successfully saved.")
             return True, 1
         except DuplicateKeyError:
@@ -143,6 +153,23 @@ async def save_file(media):
     print(f"[files] NOT SAVED: {file_name} - every file database is full or refusing writes. "
           f"Add the next DB<n>_URI in Koyeb (Settings > Environment variables) and redeploy.")
     return False, 2
+
+
+async def save_file(media):
+    """Save file in the database (the database work runs in a worker thread, see _save_file_sync)."""
+
+    file_id = unpack_new_file_id(media.file_id)
+    file_name = clean_file_name(media.file_name)
+
+    file = {
+        'file_id': file_id,
+        'file_name': file_name,
+        'file_size': media.file_size,
+        'caption': media.caption.html if media.caption else None
+    }
+
+    return await asyncio.get_running_loop().run_in_executor(
+        DB_EXECUTOR, _save_file_sync, file, file_id, file_name, media.file_size)
 
 def clean_file_name(file_name):
     """Clean and format the file name."""
