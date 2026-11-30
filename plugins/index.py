@@ -1,6 +1,4 @@
-# Don't Remove Credit @VJ_Botz
-# Subscribe YouTube Channel For Amazing Bot @Tech_VJ
-# Ask Doubt on telegram @KingVJ01
+
 
 import logging, re, asyncio, os, time
 from utils import temp
@@ -21,8 +19,9 @@ lock = asyncio.Lock()
 # variable in Koyeb (1 = one after another like before, maximum 16).
 INDEX_CONCURRENCY = max(1, min(16, int(os.environ.get("INDEX_CONCURRENCY", "8"))))
 # The progress message is edited at most once per this many seconds. Telegram punishes frequent
-# edits with a FLOOD_WAIT of HOURS on every edit the bot makes, so this is kept low on purpose.
-PROGRESS_EVERY_S = 15
+# edits with a FLOOD_WAIT of HOURS on every edit the bot makes, so this is kept low on purpose
+# (30 s = 2 edits per minute). Saving speed does NOT depend on it. Minimum 10 seconds.
+PROGRESS_EVERY_S = max(10, int(os.environ.get("INDEX_PROGRESS_SECONDS", "30")))
 # A flood wait longer than this while fetching messages stops the indexing with a "continue with
 # /setskip" message instead of leaving the bot waiting for hours.
 MAX_AUTO_WAIT_S = 300
