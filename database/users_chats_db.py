@@ -7,6 +7,7 @@ from pymongo.errors import (DuplicateKeyError, ServerSelectionTimeoutError, PyMo
 import motor.motor_asyncio
 from pymongo import MongoClient
 from database.extra_dbs import extra_db_uris
+from database.premium_share_db import PremiumShareMixin
 from info import DATABASE_NAME, USER_DB_URI, OTHER_DB_URI, PREMIUM_DB_URI, CUSTOM_FILE_CAPTION, IMDB, IMDB_TEMPLATE, MELCOW_NEW_USERS, BUTTON_MODE, SPELL_CHECK_REPLY, PROTECT_CONTENT, AUTO_DELETE, MAX_BTN, AUTO_FFILTER, SHORTLINK_API, SHORTLINK_URL, SHORTLINK_MODE, TUTORIAL, IS_TUTORIAL
 import time
 import datetime
@@ -143,6 +144,10 @@ _COLLECTION_SPECS = {
     "pending_screenshots": dict(key_field="user_id", exact_count=True),
     "payment_signatures": dict(key_field="key", unique_field="key", exact_count=True),
     "support_links": dict(exact_count=True),
+    # /login (premium on other accounts) and /premium_transfer
+    "premium_logins": dict(key_field="device_id", exact_count=True),
+    "premium_login_codes": dict(key_field="owner_id", exact_count=True),
+    "premium_transfers": dict(exact_count=True),
 }
 
 
@@ -649,7 +654,7 @@ class _MultiDatabase:
         return await self._dbs[-1].command(cmd, *args, **kwargs)
 
 
-class Database:
+class Database(PremiumShareMixin):
     
     def __init__(self, uri, database_name, premium_uri=None):
         self._client = motor.motor_asyncio.AsyncIOMotorClient(
@@ -696,6 +701,12 @@ class Database:
         self.pending_screenshots = self.db.pending_screenshots
         self.payment_signatures = self.db.payment_signatures   # unique-key claims: one real payment = one premium
         self.support_links = self.db.support_links
+
+        # /login (log other accounts in to a premium) + /premium_transfer - see premium_share_db.py
+        self.premium_logins = self.db.premium_logins
+        self.premium_login_codes = self.db.premium_login_codes
+        self.premium_transfers = self.db.premium_transfers
+        self._link_cache = {}
 
         # Safety net for the daily expiry notifier: if marking a user as "notified" ever fails
         # (database full / down), remember it here so the same "premium ended" message is not
@@ -895,23 +906,27 @@ class Database:
         user_data = await self.get_user(user_id)
         if user_data:
             expiry_time = user_data.get("expiry_time")
-            if expiry_time is None:
-                # User previously used the free trial, but it has ended.
-                return False
-            elif isinstance(expiry_time, datetime.datetime) and datetime.datetime.now() <= expiry_time:
+            if isinstance(expiry_time, datetime.datetime) and datetime.datetime.now() <= expiry_time:
                 return True
-            else:
+            if expiry_time is not None:
                 try:
                     await self.users.update_one({"id": user_id}, {"$set": {"expiry_time": None}})
                 except PyMongoError as e:
                     # Only bookkeeping (marks the old plan as ended). The answer is still "no premium".
                     logger.warning(f"[premium] could not mark premium ended for {user_id}: {e}")
-        return False
+        # Not premium on their own (no plan, free trial over, or plan ended): maybe this account
+        # is logged in (/login) to somebody else's premium, which counts while that one is active.
+        return await self._has_linked_premium(user_id)
     
     async def check_remaining_uasge(self, userid):
         user_id = userid
         user_data = await self.get_user(user_id)        
-        expiry_time = user_data.get("expiry_time")
+        expiry_time = user_data.get("expiry_time") if user_data else None
+        if not (isinstance(expiry_time, datetime.datetime) and expiry_time > datetime.datetime.now()):
+            # logged in (/login) to someone else's premium -> show THAT premium's remaining time
+            linked = await self.linked_expiry(user_id)
+            if linked:
+                expiry_time = linked
         # Calculate remaining time
         remaining_time = expiry_time - datetime.datetime.now()
         return remaining_time
