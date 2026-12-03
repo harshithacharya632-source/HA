@@ -30,6 +30,12 @@ logger = logging.getLogger(__name__)
 HTML = enums.ParseMode.HTML
 S = enums.ButtonStyle
 
+# Pyrogram runs only the FIRST matching handler of a group, and plugin files load in alphabetical
+# order. plugins/pm_filter.py has a catch-all private-text handler in group 0 that loads BEFORE
+# this file, so /login and /premium_transfer (also group 0) were never reached -> "bot not
+# responding". Commands and buttons here therefore live in an earlier group.
+CMD_GROUP = -4
+
 AWAIT_SECONDS = 180          # how long /login waits for the code
 FAIL_LIMIT = 5               # wrong codes allowed ...
 FAIL_WINDOW = 600            # ... per 10 minutes, then a short block
@@ -41,6 +47,15 @@ _TRANSFER_BUSY = set()       # (sender, target) transfers running right now
 
 def _btn(text, data, style=None):
     return InlineKeyboardButton(text, callback_data=data, style=style) if style else InlineKeyboardButton(text, callback_data=data)
+
+
+def _is_banned(uid):
+    """Banned users are answered by plugins/banned.py - do nothing here for them."""
+    try:
+        from utils import temp
+        return uid in (getattr(temp, "BANNED_USERS", None) or [])
+    except Exception:
+        return False
 
 
 def _full_name(u):
@@ -85,11 +100,11 @@ TRANSFER_USAGE = (
 )
 
 
-@Client.on_message(filters.command(["premium_transfer", "premium_transper"]))
+@Client.on_message(filters.command(["premium_transfer", "premium_transper"]), group=CMD_GROUP)
 async def premium_transfer_cmd(client, message):
     if PREMIUM_AND_REFERAL_MODE == False:
         return
-    if not message.from_user:
+    if not message.from_user or _is_banned(message.from_user.id):
         return
     if message.chat.type != enums.ChatType.PRIVATE:
         return await message.reply_text("🔒 Please use /premium_transfer in my private chat.")
@@ -140,7 +155,7 @@ async def premium_transfer_cmd(client, message):
         parse_mode=HTML, reply_markup=kb)
 
 
-@Client.on_callback_query(filters.regex(r"^ptx_"))
+@Client.on_callback_query(filters.regex(r"^ptx_"), group=CMD_GROUP)
 async def premium_transfer_cb(client, query):
     await _premium_transfer_cb(client, query)
     query.stop_propagation()
@@ -300,11 +315,11 @@ async def _panel_for(client, uid):
     return await _ask_panel()
 
 
-@Client.on_message(filters.command("login"))
+@Client.on_message(filters.command("login"), group=CMD_GROUP)
 async def login_cmd(client, message):
     if PREMIUM_AND_REFERAL_MODE == False:
         return
-    if not message.from_user:
+    if not message.from_user or _is_banned(message.from_user.id):
         return
     if message.chat.type != enums.ChatType.PRIVATE:
         return await message.reply_text("🔒 Please use /login in my private chat (the code is secret).")
@@ -326,6 +341,8 @@ async def _code_filter(_, __, message):
     if PREMIUM_AND_REFERAL_MODE == False or not message.from_user or not message.text:
         return False
     if message.chat.type != enums.ChatType.PRIVATE:
+        return False
+    if _is_banned(message.from_user.id):
         return False
     text = message.text.strip()
     if text.startswith("/"):
@@ -413,7 +430,7 @@ async def _try_login(client, message, raw):
 # =====================================================================
 #  /login  -  buttons
 # =====================================================================
-@Client.on_callback_query(filters.regex(r"^plog_"))
+@Client.on_callback_query(filters.regex(r"^plog_"), group=CMD_GROUP)
 async def login_cb(client, query):
     try:
         await _login_cb(client, query)
