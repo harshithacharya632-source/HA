@@ -12,6 +12,7 @@ from database.ia_filterdb import col, sec_col, db as vjdb, sec_db, get_file_deta
 from print_type import print_label, strip_print_tag, order_hd_first
 from generic_search import is_generic_query, GENERIC_POOL_SIZE
 from private_req import track_request, hide_if_private
+from login_identity import shown_mention, apply_identity
 from database.stats_view import build_stats_text
 from database.filters_mdb import del_all, find_filter, get_filters
 from database.connections_mdb import mydb, active_connection, all_connections, delete_connection, if_active, make_active, make_inactive
@@ -39,7 +40,7 @@ async def build_searching_text(message):
     if PREMIUM_AND_REFERAL_MODE and message.from_user and await is_premium_user(message.from_user.id):
         return (
             f"👑 <b>PREMIUM USER SEARCH</b> 👑\n"
-            f"⭐ {message.from_user.mention} ⭐\n\n"
+            f"⭐ {await shown_mention(message.from_user)} ⭐\n\n"
             f"<b><i>Searching For {message.text} 🔍</i></b>"
         )
     return f"<b><i>Searching For {message.text} 🔍</i></b>"
@@ -3395,7 +3396,7 @@ async def cb_handler(client: Client, query: CallbackQuery):
             InputMediaPhoto(random.choice(PICS))
         )
         await query.message.edit_text(
-            text=script.START_TXT.format(query.from_user.mention, temp.U_NAME, temp.B_NAME),
+            text=script.START_TXT.format(await shown_mention(query.from_user), temp.U_NAME, temp.B_NAME),
             reply_markup=reply_markup,
             parse_mode=enums.ParseMode.HTML
         )
@@ -4362,7 +4363,7 @@ async def auto_filter(client, name, msg, reply_msg, ai_search, spoll=False, from
     # group, it's fetched in the BACKGROUND afterward (with a timeout)
     # and the message quietly upgrades in place with the poster/plot/cast
     # once it's ready — so results always show promptly either way.
-    user_mention = message.from_user.mention if message.from_user else "Anonymous"
+    user_mention = (await shown_mention(message.from_user)) if message.from_user else "Anonymous"
     if settings["button"]:
         cap = premium_badge + f"<b>🍃 Tʜᴇ Rᴇꜱᴜʟᴛꜱ Fᴏʀ ➤ {search}\n🍃 Rᴇǫᴜᴇsᴛᴇᴅ Bʏ ➤ {user_mention}\n🍃 ʀᴇsᴜʟᴛ sʜᴏᴡ ɪɴ ➤ {remaining_seconds} sᴇᴄᴏɴᴅs\n🍃 ᴘᴏᴡᴇʀᴇᴅ ʙʏ ➤ {message.chat.title}</b>"
     else:
@@ -4438,6 +4439,7 @@ async def auto_filter(client, name, msg, reply_msg, ai_search, spoll=False, from
         )
         if message.from_user:
             temp.IMDB_CAP[message.from_user.id] = upgraded_cap
+        upgraded_cap = await apply_identity(upgraded_cap, message.from_user)     # logged-in account -> premium account's name
         # if the user already deleted their search, the upgraded result must not bring their tag back
         upgraded_cap = hide_if_private(fuk, upgraded_cap, message.from_user.id if message.from_user else None)
         if not settings["button"]:
