@@ -1,7 +1,8 @@
 # plugins/premium_login.py
 # ---------------------------------------------------------------------
-#  /premium_transfer <user_id>   (also /premium_transper)
-#       give your FULL remaining premium to a friend / family member (no partial days).
+#  /premium_transfer <user_id> [days]   (also /premium_transper)
+#       give premium to a friend / family member: some days (you keep the rest),
+#       or - with no days - your FULL remaining premium.
 #  /login
 #       premium owner : shows the login code, the accounts logged in (x/2) and lets you
 #                       generate / revoke a code and log any account out.
@@ -14,6 +15,7 @@
 import asyncio
 import datetime
 import logging
+import re
 import time
 
 from pyrogram import Client, filters, enums
@@ -30,12 +32,6 @@ logger = logging.getLogger(__name__)
 HTML = enums.ParseMode.HTML
 S = enums.ButtonStyle
 
-# Pyrogram runs only the FIRST matching handler of a group, and plugin files load in alphabetical
-# order. plugins/pm_filter.py has a catch-all private-text handler in group 0 that loads BEFORE
-# this file, so /login and /premium_transfer (also group 0) were never reached -> "bot not
-# responding". Commands and buttons here therefore live in an earlier group.
-CMD_GROUP = -4
-
 AWAIT_SECONDS = 180          # how long /login waits for the code
 FAIL_LIMIT = 5               # wrong codes allowed ...
 FAIL_WINDOW = 600            # ... per 10 minutes, then a short block
@@ -47,15 +43,6 @@ _TRANSFER_BUSY = set()       # (sender, target) transfers running right now
 
 def _btn(text, data, style=None):
     return InlineKeyboardButton(text, callback_data=data, style=style) if style else InlineKeyboardButton(text, callback_data=data)
-
-
-def _is_banned(uid):
-    """Banned users are answered by plugins/banned.py - do nothing here for them."""
-    try:
-        from utils import temp
-        return uid in (getattr(temp, "BANNED_USERS", None) or [])
-    except Exception:
-        return False
 
 
 def _full_name(u):
@@ -93,18 +80,21 @@ def _blocked_seconds(uid):
 # =====================================================================
 TRANSFER_USAGE = (
     "🎁 <b>Premium Transfer</b>\n\n"
-    "Give your <b>full</b> remaining premium to a friend or family member:\n"
+    "Share your premium with a friend or family member:\n\n"
+    "📦 <b>Some days</b> (you keep the rest):\n"
+    "<code>/premium_transfer 467833728 3day</code>\n\n"
+    "🎁 <b>Everything</b> (no days):\n"
     "<code>/premium_transfer 467833728</code>\n\n"
-    "⚠️ The whole premium moves to them and you lose it right away. "
-    "You can't add days - only the full premium can be transferred."
+    "⚠️ What you send leaves your premium right away."
 )
+_DAYS_RE = re.compile(r"^(\d{1,4})(?:d|day|days)?$", re.I)
 
 
-@Client.on_message(filters.command(["premium_transfer", "premium_transper"]), group=CMD_GROUP)
+@Client.on_message(filters.command(["premium_transfer", "premium_transper"]))
 async def premium_transfer_cmd(client, message):
     if PREMIUM_AND_REFERAL_MODE == False:
         return
-    if not message.from_user or _is_banned(message.from_user.id):
+    if not message.from_user:
         return
     if message.chat.type != enums.ChatType.PRIVATE:
         return await message.reply_text("🔒 Please use /premium_transfer in my private chat.")
@@ -115,11 +105,18 @@ async def premium_transfer_cmd(client, message):
         args = args[1:]
     if not args or not args[0].isdigit():
         return await message.reply_text(TRANSFER_USAGE, parse_mode=HTML)
-    if len(args) > 1:
-        return await message.reply_text(
-            "⚠️ You can't choose days - the <b>full</b> premium is transferred.\n\n"
-            "Send only the user id:\n<code>/premium_transfer 467833728</code>", parse_mode=HTML)
     target = int(args[0])
+
+    days = None                                      # no days = the full premium
+    rest = "".join(args[1:]).strip()
+    if rest:
+        m = _DAYS_RE.match(rest)
+        if not m or int(m.group(1)) < 1:
+            return await message.reply_text(
+                "🤔 I didn't understand the days.\n\nSome days: <code>/premium_transfer "
+                f"{target} 3day</code>\nEverything: <code>/premium_transfer {target}</code>", parse_mode=HTML)
+        days = int(m.group(1))
+
     if target == uid:
         return await message.reply_text("😅 You can't transfer premium to yourself.")
 
@@ -131,6 +128,16 @@ async def premium_transfer_cmd(client, message):
                 "the premium can transfer it.")
         return await message.reply_text("😢 You don't have an active premium to transfer.\n\nCheck /plan")
 
+    remaining = exp - datetime.datetime.now()
+    seconds = 0
+    if days is not None:
+        seconds = days * 86400
+        if seconds >= remaining.total_seconds() - 60:
+            return await message.reply_text(
+                f"⚠️ You only have <b>{fmt_remaining(remaining)}</b> left, so you can't send {days} day(s).\n\n"
+                f"Send fewer days, or send everything with no days:\n<code>/premium_transfer {target}</code>",
+                parse_mode=HTML)
+
     try:
         tu = await client.get_users(target)
     except Exception:
@@ -140,22 +147,28 @@ async def premium_transfer_cmd(client, message):
     if getattr(tu, "is_bot", False):
         return await message.reply_text("🤖 You can't transfer premium to a bot.")
 
-    remaining = exp - datetime.datetime.now()
+    if days is None:
+        body = (f"⏳ You transfer your FULL premium: <b>{fmt_remaining(remaining)}</b>\n"
+                f"📅 Your expiry: {fmt_expiry(exp)}\n\n"
+                "⚠️ You lose your premium immediately (and every account logged in with /login). "
+                "This can't be undone.")
+    else:
+        keep = remaining - datetime.timedelta(seconds=seconds)
+        body = (f"📦 You send: <b>{days} day(s)</b>\n"
+                f"🔒 You keep: <b>{fmt_remaining(keep)}</b>\n\n"
+                f"⚠️ Those {days} day(s) leave your premium right away. This can't be undone.")
     kb = InlineKeyboardMarkup([[
-        _btn("✅ Confirm transfer", f"ptx_ok#{uid}#{target}#{int(exp.timestamp())}", S.SUCCESS),
+        _btn("✅ Confirm transfer", f"ptx_ok#{uid}#{target}#{int(exp.timestamp())}#{seconds}", S.SUCCESS),
         _btn("❌ Cancel", "ptx_no", S.DANGER),
     ]])
     await message.reply_text(
         "🎁 <b>Premium Transfer</b>\n\n"
         f"👤 To: {mention(target, _full_name(tu))} (<code>{target}</code>)\n"
-        f"⏳ You transfer your FULL premium: <b>{fmt_remaining(remaining)}</b>\n"
-        f"📅 Your expiry: {fmt_expiry(exp)}\n\n"
-        "⚠️ You lose your premium immediately (and every account logged in with /login). "
-        "This can't be undone.\n\nConfirm?",
+        f"{body}\n\nConfirm?",
         parse_mode=HTML, reply_markup=kb)
 
 
-@Client.on_callback_query(filters.regex(r"^ptx_"), group=CMD_GROUP)
+@Client.on_callback_query(filters.regex(r"^ptx_"))
 async def premium_transfer_cb(client, query):
     await _premium_transfer_cb(client, query)
     query.stop_propagation()
@@ -167,8 +180,9 @@ async def _premium_transfer_cb(client, query):
         await query.answer("Cancelled")
         return await _safe_edit(query.message, "❌ Premium transfer cancelled.")
     try:
-        _, sender, target, exp_epoch = data.split("#")
-        sender, target, exp_epoch = int(sender), int(target), int(exp_epoch)
+        parts = data.split("#")
+        sender, target, exp_epoch = int(parts[1]), int(parts[2]), int(parts[3])
+        seconds = int(parts[4]) if len(parts) > 4 else 0          # 0 = the full premium
     except Exception:
         return await query.answer("Invalid button", show_alert=True)
     uid = query.from_user.id
@@ -188,7 +202,10 @@ async def _premium_transfer_cb(client, query):
             return await _safe_edit(query.message,
                                     "⚠️ Your premium changed since this message. Send /premium_transfer again.")
         await query.answer("Transferring…")
-        status, info = await db.transfer_premium(uid, target)
+        status, info = await db.transfer_premium(uid, target, seconds or None)
+        if status == "too_much":
+            return await _safe_edit(query.message, "⚠️ That is more than you have left. Nothing was moved. "
+                                                   "Send /premium_transfer again.")
         if status == "changed":
             return await _safe_edit(query.message, "⚠️ Your premium changed while transferring. Nothing was moved. "
                                                    "Send /premium_transfer again.")
@@ -197,19 +214,28 @@ async def _premium_transfer_cb(client, query):
         if status != "ok":
             return await _safe_edit(query.message, "⚠️ Could not transfer right now. Your premium was NOT changed. "
                                                    "Please try again in a minute.")
-        left = fmt_remaining(info["remaining"])
-        extra = f"\n🔓 {len(info['devices'])} logged-in account(s) were logged out." if info["devices"] else ""
-        await _safe_edit(
-            query.message,
-            "✅ <b>Premium transferred!</b>\n\n"
-            f"👤 To: <code>{target}</code>\n"
-            f"⏳ Moved: <b>{left}</b>{extra}\n\n"
-            "You no longer have premium. Get a new one anytime: /plan")
+        moved = fmt_remaining(info["moved"])
+        if info["full"]:
+            extra = f"\n🔓 {len(info['devices'])} logged-in account(s) were logged out." if info["devices"] else ""
+            await _safe_edit(
+                query.message,
+                "✅ <b>Premium transferred!</b>\n\n"
+                f"👤 To: <code>{target}</code>\n"
+                f"⏳ Moved: <b>{moved}</b>{extra}\n\n"
+                "You no longer have premium. Get a new one anytime: /plan")
+        else:
+            await _safe_edit(
+                query.message,
+                "✅ <b>Premium sent!</b>\n\n"
+                f"👤 To: <code>{target}</code>\n"
+                f"📦 Sent: <b>{moved}</b>\n"
+                f"🔒 You still have: <b>{fmt_remaining(info['sender_left'])}</b>\n"
+                f"📅 Your premium ends: {fmt_expiry(info['sender_expiry'])}")
         await _safe_send(
             client, target,
             "🎁 <b>You received a premium gift!</b>\n\n"
-            f"{mention(uid, _full_name(query.from_user))} transferred their premium to you.\n"
-            f"⏳ Added: <b>{left}</b>\n"
+            f"{mention(uid, _full_name(query.from_user))} sent you their premium.\n"
+            f"⏳ Added: <b>{moved}</b>\n"
             f"📅 Your premium now ends: <b>{fmt_expiry(info['new_expiry'])}</b>\n\n"
             "Enjoy! 🍿  Check /myplan\n"
             "💡 Want to use it on another account too? Send /login")
@@ -219,8 +245,9 @@ async def _premium_transfer_cb(client, query):
                              "so you are logged out.")
         if LOG_CHANNEL:
             await _safe_send(client, LOG_CHANNEL,
-                             f"🎁 <b>Premium transfer</b>\n{mention(uid, _full_name(query.from_user))} "
-                             f"(<code>{uid}</code>) ➜ <code>{target}</code>\n⏳ {left}")
+                             f"🎁 <b>Premium transfer ({'full' if info['full'] else 'part'})</b>\n"
+                             f"{mention(uid, _full_name(query.from_user))} (<code>{uid}</code>) ➜ "
+                             f"<code>{target}</code>\n⏳ {moved}")
     finally:
         _TRANSFER_BUSY.discard(key)
 
@@ -315,11 +342,11 @@ async def _panel_for(client, uid):
     return await _ask_panel()
 
 
-@Client.on_message(filters.command("login"), group=CMD_GROUP)
+@Client.on_message(filters.command("login"))
 async def login_cmd(client, message):
     if PREMIUM_AND_REFERAL_MODE == False:
         return
-    if not message.from_user or _is_banned(message.from_user.id):
+    if not message.from_user:
         return
     if message.chat.type != enums.ChatType.PRIVATE:
         return await message.reply_text("🔒 Please use /login in my private chat (the code is secret).")
@@ -341,8 +368,6 @@ async def _code_filter(_, __, message):
     if PREMIUM_AND_REFERAL_MODE == False or not message.from_user or not message.text:
         return False
     if message.chat.type != enums.ChatType.PRIVATE:
-        return False
-    if _is_banned(message.from_user.id):
         return False
     text = message.text.strip()
     if text.startswith("/"):
@@ -400,14 +425,24 @@ async def _try_login(client, message, raw):
     owner = info["owner_id"]
     _AWAITING.pop(uid, None)
     _FAILS.pop(uid, None)
+    ou = None
     try:
         ou = await client.get_users(owner)
         oname = mention(owner, _full_name(ou))
     except Exception:
         oname = f"<code>{owner}</code>"
+    shown_note = ""
+    try:
+        ofirst = getattr(ou, "first_name", None)
+        if ofirst:
+            if not ((await db.get_user(owner)) or {}).get("name"):
+                await db.update_user({"id": owner, "name": ofirst})       # the name shown while logged in
+            shown_note = f"\n🪪 While you are logged in, the bot shows <b>{h(ofirst)}</b> as your name."
+    except Exception:
+        pass
     await message.reply_text(
         "✅ <b>Logged in!</b>\n\n"
-        f"You are now using {oname}'s premium.\n"
+        f"You are now using {oname}'s premium.{shown_note}\n"
         f"⏳ Remaining: <b>{fmt_remaining(info['expiry'] - datetime.datetime.now())}</b>\n"
         f"📅 Expires: {fmt_expiry(info['expiry'])}\n\n"
         "Premium stays on while that premium is active.\n"
@@ -430,7 +465,7 @@ async def _try_login(client, message, raw):
 # =====================================================================
 #  /login  -  buttons
 # =====================================================================
-@Client.on_callback_query(filters.regex(r"^plog_"), group=CMD_GROUP)
+@Client.on_callback_query(filters.regex(r"^plog_"))
 async def login_cb(client, query):
     try:
         await _login_cb(client, query)
