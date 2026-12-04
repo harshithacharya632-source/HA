@@ -58,6 +58,18 @@ class PremiumShareMixin:
             return None
         return await self.own_premium_expiry(owner)
 
+    async def get_login_identity(self, user_id):
+        """(owner_id, owner_name) while this account is logged in to an ACTIVE premium of
+        someone else, else None. Used to show the premium account's name (login_identity.py)."""
+        owner = await self.get_login_owner(user_id)
+        if not owner or owner == int(user_id):
+            return None
+        odata = await self.get_user(owner)
+        exp = odata.get("expiry_time") if odata else None
+        if not (isinstance(exp, datetime.datetime) and exp > _now()):
+            return None
+        return owner, (odata.get("name") or None)
+
     async def _has_linked_premium(self, user_id):
         """Hot path (every search / file click of a free user): never raises."""
         try:
@@ -167,9 +179,9 @@ class PremiumShareMixin:
         return devices
 
     # ── premium transfer ────────────────────────────────────────────────
-    async def transfer_premium(self, from_id, to_id):
-        """Move the FULL remaining premium of from_id to to_id.
-        Returns (status, info): ok | no_premium | changed | error"""
+    async def transfer_premium(self, from_id, to_id, seconds=None):
+        """Move premium from from_id to to_id: the FULL remaining time (seconds=None) or a part of it.
+        Returns (status, info): ok | no_premium | changed | too_much | error"""
         from_id, to_id = int(from_id), int(to_id)
         now = _now()
         src = await self.get_user(from_id)
@@ -177,12 +189,22 @@ class PremiumShareMixin:
         if not (isinstance(exp, datetime.datetime) and exp > now):
             return "no_premium", None
         remaining = exp - now
+        full = seconds is None
+        if full:
+            delta = remaining
+        else:
+            seconds = int(seconds)
+            # a part must leave the sender at least a minute (otherwise it is the full transfer)
+            if seconds <= 0 or seconds >= remaining.total_seconds() - 60:
+                return "too_much", {"remaining": remaining}
+            delta = datetime.timedelta(seconds=seconds)
+        sender_new = None if full else exp - delta
+        sender_set = {"expiry_time": sender_new, "premium_transferred_to": to_id, "premium_transferred_at": now}
+        if not full:
+            sender_set.update({"expiry_reminder_sent": False, "expired_notified": False})
         # 1) take it from the sender. Compare-and-swap on the exact expiry that was just read:
         #    a double click / two bots at once can never move the same premium twice.
-        res = await self.users.update_one(
-            {"id": from_id, "expiry_time": exp},
-            {"$set": {"expiry_time": None, "premium_transferred_to": to_id, "premium_transferred_at": now}},
-        )
+        res = await self.users.update_one({"id": from_id, "expiry_time": exp}, {"$set": sender_set})
         if not res or res.modified_count != 1:
             return "changed", None
         # 2) give it to the receiver (added on top of anything they still have)
@@ -190,7 +212,7 @@ class PremiumShareMixin:
             dst = await self.get_user(to_id)
             dexp = dst.get("expiry_time") if dst else None
             base = dexp if isinstance(dexp, datetime.datetime) and dexp > now else now
-            new_exp = base + remaining
+            new_exp = base + delta
             await self.update_user({"id": to_id, "expiry_time": new_exp,
                                     "expiry_reminder_sent": False, "expired_notified": False})
         except Exception as e:
@@ -202,14 +224,17 @@ class PremiumShareMixin:
             logger.error(f"[premium_transfer] {from_id} -> {to_id} failed: {e}")
             return "error", e
         removed = []
-        try:                                       # their logged-in accounts go with the premium
-            removed = await self.unlink_all_devices(from_id)
-        except Exception as e:
-            logger.warning(f"[premium_transfer] could not log out devices of {from_id}: {e}")
+        if full:
+            try:                                   # a full transfer also logs out the sender's accounts
+                removed = await self.unlink_all_devices(from_id)
+            except Exception as e:
+                logger.warning(f"[premium_transfer] could not log out devices of {from_id}: {e}")
         try:
             await self.premium_transfers.insert_one({
-                "from_id": from_id, "to_id": to_id, "seconds": int(remaining.total_seconds()),
-                "sender_expiry": exp, "receiver_expiry": new_exp, "at": now})
+                "from_id": from_id, "to_id": to_id, "seconds": int(delta.total_seconds()), "full": full,
+                "sender_expiry": sender_new, "receiver_expiry": new_exp, "at": now})
         except Exception as e:
             logger.warning(f"[premium_transfer] history write failed: {e}")
-        return "ok", {"remaining": remaining, "new_expiry": new_exp, "devices": removed}
+        return "ok", {"full": full, "moved": delta, "new_expiry": new_exp, "devices": removed,
+                      "sender_expiry": sender_new,
+                      "sender_left": (sender_new - now) if sender_new else datetime.timedelta(0)}
