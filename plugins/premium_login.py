@@ -40,6 +40,12 @@ _AWAITING = {}               # user_id -> monotonic deadline (waiting for a code
 _FAILS = {}                  # user_id -> [monotonic times of wrong codes]
 _TRANSFER_BUSY = set()       # (sender, target) transfers running right now
 
+# Commands MUST live in a group BELOW 0. plugins/pm_filter.py's `pm_text` (group 0) matches every
+# private text message - including "/login" - and silently returns on a leading "/". Pyrogram runs
+# only the FIRST matching handler per group, and pm_filter loads before premium_login (sorted order),
+# so in group 0 these commands never ran. Same fix as promo_codes.py (CMD_GROUP = -4).
+CMD_GROUP = -4
+
 
 def _btn(text, data, style=None):
     return InlineKeyboardButton(text, callback_data=data, style=style) if style else InlineKeyboardButton(text, callback_data=data)
@@ -90,7 +96,7 @@ TRANSFER_USAGE = (
 _DAYS_RE = re.compile(r"^(\d{1,4})(?:d|day|days)?$", re.I)
 
 
-@Client.on_message(filters.command(["premium_transfer", "premium_transper"]))
+@Client.on_message(filters.command(["premium_transfer", "premium_transper"]), group=CMD_GROUP)
 async def premium_transfer_cmd(client, message):
     if PREMIUM_AND_REFERAL_MODE == False:
         return
@@ -342,7 +348,7 @@ async def _panel_for(client, uid):
     return await _ask_panel()
 
 
-@Client.on_message(filters.command("login"))
+@Client.on_message(filters.command("login"), group=CMD_GROUP)
 async def login_cmd(client, message):
     if PREMIUM_AND_REFERAL_MODE == False:
         return
