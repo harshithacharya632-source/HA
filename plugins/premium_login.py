@@ -22,6 +22,7 @@ from pyrogram import Client, filters, enums
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from database.users_chats_db import db
+from utils import temp
 from info import PREMIUM_AND_REFERAL_MODE, LOG_CHANNEL
 from premium_share import (
     MAX_LOGIN_DEVICES, LOGIN_CODE_MINUTES, normalize_code,
@@ -32,6 +33,11 @@ logger = logging.getLogger(__name__)
 HTML = enums.ParseMode.HTML
 S = enums.ButtonStyle
 
+# Handler order matters in Pyrogram: in ONE group only the FIRST matching handler runs, and
+# pm_filter's pm_text (every private text message, commands included) is loaded BEFORE this
+# file - so in group 0 it swallowed /login and /premium_transfer. Own early group = they always
+# arrive, whatever folder / order the plugins are loaded in.
+CMD_GROUP = -8
 AWAIT_SECONDS = 180          # how long /login waits for the code
 FAIL_LIMIT = 5               # wrong codes allowed ...
 FAIL_WINDOW = 600            # ... per 10 minutes, then a short block
@@ -40,11 +46,9 @@ _AWAITING = {}               # user_id -> monotonic deadline (waiting for a code
 _FAILS = {}                  # user_id -> [monotonic times of wrong codes]
 _TRANSFER_BUSY = set()       # (sender, target) transfers running right now
 
-# Commands MUST live in a group BELOW 0. plugins/pm_filter.py's `pm_text` (group 0) matches every
-# private text message - including "/login" - and silently returns on a leading "/". Pyrogram runs
-# only the FIRST matching handler per group, and pm_filter loads before premium_login (sorted order),
-# so in group 0 these commands never ran. Same fix as promo_codes.py (CMD_GROUP = -4).
-CMD_GROUP = -4
+
+def _banned(user):
+    return bool(user) and user.id in temp.BANNED_USERS
 
 
 def _btn(text, data, style=None):
@@ -96,11 +100,11 @@ TRANSFER_USAGE = (
 _DAYS_RE = re.compile(r"^(\d{1,4})(?:d|day|days)?$", re.I)
 
 
-@Client.on_message(filters.command(["premium_transfer", "premium_transper"]), group=CMD_GROUP)
+@Client.on_message(filters.private & filters.command(["premium_transfer", "premium_transper"]), group=CMD_GROUP)
 async def premium_transfer_cmd(client, message):
     if PREMIUM_AND_REFERAL_MODE == False:
         return
-    if not message.from_user:
+    if not message.from_user or _banned(message.from_user):
         return
     if message.chat.type != enums.ChatType.PRIVATE:
         return await message.reply_text("🔒 Please use /premium_transfer in my private chat.")
@@ -176,6 +180,8 @@ async def premium_transfer_cmd(client, message):
 
 @Client.on_callback_query(filters.regex(r"^ptx_"))
 async def premium_transfer_cb(client, query):
+    if _banned(query.from_user):
+        return await query.answer("You are banned from using this bot.", show_alert=True)
     await _premium_transfer_cb(client, query)
     query.stop_propagation()
 
@@ -348,11 +354,11 @@ async def _panel_for(client, uid):
     return await _ask_panel()
 
 
-@Client.on_message(filters.command("login"), group=CMD_GROUP)
+@Client.on_message(filters.private & filters.command("login"), group=CMD_GROUP)
 async def login_cmd(client, message):
     if PREMIUM_AND_REFERAL_MODE == False:
         return
-    if not message.from_user:
+    if not message.from_user or _banned(message.from_user):
         return
     if message.chat.type != enums.ChatType.PRIVATE:
         return await message.reply_text("🔒 Please use /login in my private chat (the code is secret).")
@@ -372,6 +378,8 @@ async def login_cmd(client, message):
 # =====================================================================
 async def _code_filter(_, __, message):
     if PREMIUM_AND_REFERAL_MODE == False or not message.from_user or not message.text:
+        return False
+    if _banned(message.from_user):
         return False
     if message.chat.type != enums.ChatType.PRIVATE:
         return False
@@ -473,6 +481,8 @@ async def _try_login(client, message, raw):
 # =====================================================================
 @Client.on_callback_query(filters.regex(r"^plog_"))
 async def login_cb(client, query):
+    if _banned(query.from_user):
+        return await query.answer("You are banned from using this bot.", show_alert=True)
     try:
         await _login_cb(client, query)
     except Exception as e:
