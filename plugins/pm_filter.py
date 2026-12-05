@@ -2594,6 +2594,15 @@ async def filter_qualities_cb_handler(client: Client, query: CallbackQuery):
                 
 @Client.on_callback_query(group=1)
 async def cb_handler(client: Client, query: CallbackQuery):
+    if not temp.U_NAME:
+        # A button pressed in the first seconds after a restart: the bot's username is not loaded
+        # yet, so the file link would be https://telegram.me/None?... (400 URL_INVALID). Load it now.
+        try:
+            _me = await client.get_me()
+            temp.U_NAME, temp.B_NAME = _me.username, _me.first_name
+            temp.B_LINK = f"https://t.me/{_me.username}"
+        except Exception:
+            return await query.answer("⏳ The bot is starting, please try again in a few seconds.", show_alert=True)
     if query.data == "close_data":
         await query.message.delete()
     elif query.data == "get_trail":
