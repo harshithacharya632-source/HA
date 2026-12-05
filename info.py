@@ -54,7 +54,7 @@ GOOGLE_VISION_API_KEY = environ.get('GOOGLE_VISION_API_KEY', '')
 OCR_SPACE_API_KEY = environ.get('OCR_SPACE_API_KEY', '')
 
 # This Is File Channel Where You Upload Your File Then Bot Automatically Save It In Database 
-CHANNELS = [int(ch) if id_pattern.search(ch) else ch for ch in environ.get('CHANNELS', '-1002954653440 -1003605145954').split()]  # For Multiple Id Use One Space Between Each.
+CHANNELS = [int(ch) if id_pattern.search(ch) else ch for ch in environ.get('CHANNELS', '-1002954653440 -1003605145954 -1005821620282').split()]  # For Multiple Id Use One Space Between Each.
 
 # auth_channel means force subscribe channel.
 # if REQUEST_TO_JOIN_MODE is true then force subscribe work like request to join fsub, else if false then work like normal fsub.
