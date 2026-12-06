@@ -362,6 +362,25 @@ def exact_flags(names, search):
     return out
 
 
+# What may stand in front of a title: [group tags], www.site.xyz, @channel, "The / A / An".
+_PFX_LEAD = (r"^(?:[\[\(\{][^\]\)\}]*[\]\)\}][\W_]*"
+             r"|www[\W_]+[a-z0-9]+(?:[\W_]+[a-z]{2,4}){1,2}[\W_]+"
+             r"|@[a-z0-9_]+[\W_]+)*[\W_]*(?:(?:the|a|an)[\W_]+)?")
+
+
+def prefix_regex(search):
+    """Regex (case-insensitive) for file names whose TITLE STARTS with the search, or None when the
+    search is too loose to be worth a direct lookup. Used when the normal quick list holds only junk
+    (\"o m\": two one-letter words, MongoDB cannot use its text index for them)."""
+    core = make_query(search).core
+    if not core or (len(core) == 1 and len(core[0]) < 3):
+        return None
+    if not all(re.fullmatch(r"[a-z0-9]+", t) for t in core):
+        return None
+    words = [r"['\u2019]?".join(re.escape(c) for c in t) for t in core]
+    return _PFX_LEAD + r"[\W_]+".join(words)
+
+
 def classify(name, q, tags=None):
     """Tier of ONE file name (no result list to compare with - see rank_tiers)."""
     return rank_tiers([name], q)[0]
