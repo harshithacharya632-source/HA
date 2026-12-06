@@ -65,6 +65,11 @@ def _install(pf):
             raise RuntimeError(f"pm_filter has no '{need}' - search upgrade not installed")
 
     from smart_search import LibraryIndex, exact_flags, learn, rank_tiers, set_tags
+    from smart_search import _analyze
+
+    def _analyze_title(name):
+        ct, te, _ = _analyze(name)
+        return ct[:te]
 
     # ------------------------------------------------------------------
     #  1) RANKING:  prefix first, related after
@@ -102,6 +107,17 @@ def _install(pf):
                   if f.get("_exact") and f.get("_tier", 0) == 0 and pf.extract_season(f.get("file_name") or "")]
         if series:
             return [f for f in files if f.get("_exact") and f.get("_tier", 0) == 0]
+        try:        # no exact series found: log the series names that WILL be listed (Koyeb logs)
+            stems = {}
+            for f in files:
+                n = f.get("file_name") or ""
+                if f.get("_tier", 0) <= 1 and pf.extract_season(n):
+                    stems[" ".join(_analyze_title(n))] = stems.get(" ".join(_analyze_title(n)), 0) + 1
+            if len(stems) > 1:
+                print(f"[smart-search] series list: no exact series title; mixing {len(stems)} titles: "
+                      f"{sorted(stems.items(), key=lambda x: -x[1])[:8]}")
+        except Exception:
+            pass
         kept = [f for f in files if f.get("_tier", 0) <= 1]
         return kept or files
 
