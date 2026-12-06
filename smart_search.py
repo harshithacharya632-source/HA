@@ -100,7 +100,7 @@ def _is_stop(tok):
 #  CHANNEL / SITE TAGS
 # ======================================================================
 _TAGS = set(ENV_TAGS)
-_BARE = set()          # first (up to) two words of every file in the library: "kantara 2022", ...
+_BARE = set()          # the whole title of every file in the library, as a tuple of words
 
 
 def set_tags(tags, bare=None):
@@ -160,8 +160,12 @@ def _analyze(name):
     return ct, title_end, raw
 
 
+_TITLE_KEY_WORDS = 6      # how many words of a title are compared when looking for "the same title"
+
+
 def learn(names, min_files=6, min_followers=5, min_evidence=2, evidence_ratio=0.10):
-    """Read the library once -> (channel tags, title starts).
+    """Read the library once -> (channel tags, titles).  `titles` = the whole title of every
+    file in the library (as a tuple of words) - see rank_tiers() for what it is used for.
 
     Channel tags: a word is learned as a tag only when it starts several files followed by
     several different titles AND the same title also exists WITHOUT that word (so "Black
@@ -169,14 +173,17 @@ def learn(names, min_files=6, min_followers=5, min_evidence=2, evidence_ratio=0.
     Tags that are too rare to learn are still handled while ranking (see rank_tiers)."""
     first = Counter()
     followers = defaultdict(set)
-    bare = set()
+    bare = set()          # first two words of every file (only used below, to learn channel names)
+    titles = set()        # the whole title of every file - returned, used by rank_tiers()
     rows = []
     for name in names:
-        ct, _, _ = _analyze(name)
+        ct, te, _ = _analyze(name)
         i = _lead_skip(ct, ())
         rest = ct[i:]
         if not rest:
             continue
+        if te > i:
+            titles.add(tuple(ct[i:te][:_TITLE_KEY_WORDS]))
         bare.add(tuple(rest[:2]))
         if len(rest) < 2:
             continue
@@ -196,7 +203,7 @@ def learn(names, min_files=6, min_followers=5, min_evidence=2, evidence_ratio=0.
                 evidence[t0] += 1
         learned = {t for t in cands
                    if evidence[t] >= min_evidence and evidence[t] / first[t] >= evidence_ratio}
-    return learned | ENV_TAGS, bare
+    return learned | ENV_TAGS, titles
 
 
 def learn_tags(names, **kw):
@@ -265,7 +272,7 @@ def rank_tiers(names, search):
     core, glued, tags = q.core, q.glued, _TAGS
     tiers = [None] * n
     parsed = [None] * n
-    evid = set()                              # title starts of the plain (untagged) matches
+    evid = set()                              # whole titles of the plain (untagged) matches
     for i, nm in enumerate(names):
         ct, te, _ = _analyze(nm)
         parsed[i] = (ct, te)
@@ -275,7 +282,8 @@ def rank_tiers(names, search):
         pos = _exact_pos(ct, _lead_skip(ct, tags), core, glued)
         if pos >= 0:
             tiers[i] = 0
-            evid.add(tuple(ct[pos:pos + 2]))
+            if te > pos:
+                evid.add(tuple(ct[pos:te][:_TITLE_KEY_WORDS]))
     for i in range(n):
         if tiers[i] is not None:
             continue
@@ -285,11 +293,15 @@ def rank_tiers(names, search):
             if k >= len(ct) or ct[k - 1] in _ARTICLES or ct[k - 1].isdigit():
                 break
             if _prefix_at(ct, k, core):
-                key = tuple(ct[k:k + 2])
-                if key in evid or key in _BARE:
-                    tier = 0
-                elif k < te:
-                    tier = 1
+                if k < te:
+                    # The words in front only count as a channel / site name when the WHOLE title
+                    # that follows them also exists without them ("Tamil Blasters Kantara 2022"
+                    # next to "Kantara 2022"). Two words were not enough: "Notes FROM THE Last
+                    # Row" was taken for a "From The ..." title just because some other file
+                    # starts with "From The", and episode names ("Tulsa King S01E06 From The
+                    # Ashes") were taken for titles starting with "From".
+                    key = tuple(ct[k:te][:_TITLE_KEY_WORDS])
+                    tier = 0 if (key in evid or key in _BARE) else 1
                 break
         if tier == 3:
             for m in range(1, te):
@@ -298,6 +310,26 @@ def rank_tiers(names, search):
                     break
         tiers[i] = tier
     return tiers
+
+
+def exact_flags(names, search):
+    """True for every file whose TITLE is exactly what was typed ("From S04E01" for "from"),
+    False for longer titles ("From Friend to Fiance"). Used to list the exact title first."""
+    q = search if isinstance(search, Query) else make_query(search)
+    core = [t for t in q.core if t not in _ARTICLES] or list(q.core)
+    glued = "".join(core)
+    out = []
+    for nm in names:
+        ct, te, _ = _analyze(nm)
+        if not ct or not core:
+            out.append(False)
+            continue
+        lead = _lead_skip(ct, _TAGS)
+        words = ct[lead:te]
+        while words and words[0] in _ARTICLES:
+            words = words[1:]
+        out.append(bool(words) and (words == core or (len(glued) >= 3 and "".join(words) == glued)))
+    return out
 
 
 def classify(name, q, tags=None):
@@ -423,6 +455,17 @@ def pretty(raw_tokens):
     return " ".join(out)
 
 
+def _collapse_repeats(words):
+    """'durandar durandhar' -> 'durandar': the same word typed twice with different spellings
+    (they sound the same) is one word. A real repeat ("bang bang") is left alone."""
+    out = []
+    for w in words:
+        if out and len(w) >= 4 and w != out[-1] and phon(w) == phon(out[-1]):
+            continue
+        out.append(w)
+    return out
+
+
 def split_query(query):
     """'kantra 2022 hindi' -> (['kantra'], ['2022', 'hindi'])  title words / trailing year-quality words."""
     toks = _tokens(query)
@@ -528,7 +571,7 @@ class LibraryIndex:
     def resolve(self, query, limit=5):
         res = Resolution(typed=query)
         title_raw, suffix_raw = split_query(query)
-        qn = [_norm(t) for t in title_raw]
+        qn = _collapse_repeats([_norm(t) for t in title_raw])
         qg = "".join(qn)
         if len(qg) < 3 or qg.isdigit():
             return res
