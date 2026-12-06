@@ -312,9 +312,30 @@ def rank_tiers(names, search):
     return tiers
 
 
+# Words some uploaders put between the series name and the season marker:
+# "From TV Series S01E01", "From Complete Series S01". They are not part of the title.
+_SERIES_NOISE = frozenset("tv series show shows tvseries webseries web".split())
+
+
+def _is_exact_title(words, core, glued):
+    """words = title words of one file (leading articles removed)."""
+    while words and words[0] in _ARTICLES:
+        words = words[1:]
+    if not words:
+        return False
+    if words == core or (len(glued) >= 3 and "".join(words) == glued):
+        return True
+    trimmed = [w for w in words if w not in _SERIES_NOISE]      # "from tv series" -> "from"
+    return bool(trimmed) and trimmed != words and (
+        trimmed == core or (len(glued) >= 3 and "".join(trimmed) == glued))
+
+
 def exact_flags(names, search):
-    """True for every file whose TITLE is exactly what was typed ("From S04E01" for "from"),
-    False for longer titles ("From Friend to Fiance"). Used to list the exact title first."""
+    """True for every file whose TITLE is exactly what was typed (\"From S04E01\" for \"from\"),
+    False for longer titles (\"From Friend to Fiance\"). Used to list the exact title first.
+
+    Also exact: \"From TV Series S01E01\" (noise words after the title) and a file with an UNKNOWN
+    channel name in front (\"SomeChannel From S01E01\") when the plain title also exists."""
     q = search if isinstance(search, Query) else make_query(search)
     core = [t for t in q.core if t not in _ARTICLES] or list(q.core)
     glued = "".join(core)
@@ -326,9 +347,15 @@ def exact_flags(names, search):
             continue
         lead = _lead_skip(ct, _TAGS)
         words = ct[lead:te]
-        while words and words[0] in _ARTICLES:
-            words = words[1:]
-        out.append(bool(words) and (words == core or (len(glued) >= 3 and "".join(words) == glued)))
+        ok = _is_exact_title(list(words), core, glued)
+        if not ok:
+            for k in (1, 2):                  # unknown channel name in front?
+                if k < len(words) and words[k - 1] not in _ARTICLES and not words[k - 1].isdigit():
+                    rest = list(words[k:])
+                    if _is_exact_title(rest, core, glued) and tuple(rest[:_TITLE_KEY_WORDS]) in _BARE:
+                        ok = True
+                        break
+        out.append(ok)
     return out
 
 
