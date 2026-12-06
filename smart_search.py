@@ -71,6 +71,7 @@ fm gg la ac cx link
 _NEVER_TAGS = _ARTICLES | frozenset("""
 my mr mrs ms dr sir lord king queen super mega big little new old last first one two three
 love dark black white red blue green star
+from of in on at to for with and by vs as is it its into over under after before out up down
 """.split())
 
 
@@ -347,7 +348,9 @@ def exact_flags(names, search):
             continue
         lead = _lead_skip(ct, _TAGS)
         words = ct[lead:te]
-        ok = _is_exact_title(list(words), core, glued)
+        ok = _is_exact_title(list(ct[:te]), core, glued)         # the file starts with the typed title itself
+        if not ok:
+            ok = _is_exact_title(list(words), core, glued)       # ... or after a channel / site name
         if not ok:
             for k in (1, 2):                  # unknown channel name in front?
                 if k < len(words) and words[k - 1] not in _ARTICLES and not words[k - 1].isdigit():
