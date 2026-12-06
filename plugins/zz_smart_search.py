@@ -27,7 +27,14 @@ What changes for the user
 6. A first page that would only hold junk (the quick list found no real match) waits for the full
    list instead, so page 1 is never garbage and "1/126" does not turn into "2/2" on NEXT.
 
+7. SERIES NAME ONLY.  When the search is exactly the name of a series ("From") and that series is in the
+   library, ONLY its files are listed - "From Friend to Fiance", "From Love S01" ... are shown only when the
+   series itself is not available.  (A title word like "from" used to be mistaken for a channel name, so
+   "From.2022.S01E01" was not recognised as exactly "From".)
+
 Settings (all optional, Koyeb environment variables)
+    SERIES_EXACT_ONLY=0        switch rule 7 off (exact series first, but the longer titles stay in the list)
+    EXACT_POOL_WAIT=5          seconds page 1 may wait for the full list to find the exact series (0 = never wait)
     SEARCH_TAGS=piro,tamilmv   channel names to always ignore at the start of a file name
     SPELL_AUTOFIX=0            never auto-correct, only show the "did you mean" buttons
     SPELL_LIBRARY_LIMIT=40000  newest files read from EACH file database for the title list
@@ -51,6 +58,8 @@ LIB_TTL = 3600                                                    # reload the t
 LIB_LIMIT = int(os.environ.get("SPELL_LIBRARY_LIMIT", 40000))     # newest files read from EACH file database
 LOCAL_SPELL_WAIT = 1.2      # seconds the title lookup may take before "not found" is shown first
 JUNK_POOL_WAIT = float(os.environ.get("JUNK_POOL_WAIT", 10))   # see get_display_ranked_files() below
+SERIES_EXACT_ONLY = os.environ.get("SERIES_EXACT_ONLY", "1").strip().lower() not in ("0", "false", "no", "off")
+EXACT_POOL_WAIT = float(os.environ.get("EXACT_POOL_WAIT", 5))   # seconds page 1 may wait for the full list to find the exact series
 
 
 def _install(pf):
@@ -88,6 +97,12 @@ def _install(pf):
             f["_exact"] = e
             buckets[t].append(f)
         keep = buckets[:3] if (buckets[0] or buckets[1] or buckets[2]) else buckets[3:]
+        if SERIES_EXACT_ONLY and any(f.get("_exact") and pf.extract_season(f.get("file_name") or "")
+                                     for f in buckets[0]):
+            # The search is exactly the name of a series ("From"): list only that title. Longer titles
+            # that merely start with it ("From Friend to Fiance", "From Love S01") are shown only
+            # when the series itself is not in the library.
+            keep = [[f for f in buckets[0] if f.get("_exact")]]
         out = []
         for bucket in keep:
             bucket.sort(key=lambda f: -pf.added_ts(f))        # newest first (stable)
@@ -213,7 +228,18 @@ def _install(pf):
         if pf._fresh_full_pool(key) is not None:
             return files                                   # this IS the full list
         if any(f.get("_tier", 0) < 3 for f in files):
-            return files                                   # the quick list has real matches
+            # The quick list has real matches - but a short common word ("from") matches hundreds of
+            # files and the quick list only holds the newest 500, so the series called exactly that
+            # may be older and missing. Wait (briefly) for the full list to find it.
+            if (EXACT_POOL_WAIT > 0 and SERIES_EXACT_ONLY and len(files) >= 100
+                    and not any(f.get("_exact") for f in files)):
+                task = pf._SEASON_INFLIGHT.get(key)
+                if task is not None:
+                    await asyncio.wait({task}, timeout=EXACT_POOL_WAIT)
+                    full = pf._fresh_full_pool(key)
+                    if full:
+                        return full
+            return files
         task = pf._SEASON_INFLIGHT.get(key)
         if task is not None:
             await asyncio.wait({task}, timeout=JUNK_POOL_WAIT)
