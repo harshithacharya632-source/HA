@@ -9,6 +9,10 @@ from pyrogram.errors.exceptions.bad_request_400 import MediaEmpty, PhotoInvalidD
 from utils import get_size, is_subscribed, pub_is_subscribed, get_poster, search_gagala, temp, get_settings, save_group_settings, get_shortlink, get_tutorial, send_all, get_cap, is_premium_user
 from database.users_chats_db import db
 from database.ia_filterdb import col, sec_col, db as vjdb, sec_db, get_file_details, get_search_results, get_bad_files, delete_file_docs, file_cols, count_extra_files, DB_EXECUTOR, added_ts
+from print_type import print_label, strip_print_tag, order_hd_first
+from generic_search import is_generic_query, GENERIC_POOL_SIZE
+from private_req import track_request, hide_if_private
+from login_identity import shown_mention, apply_identity
 from database.stats_view import build_stats_text
 from database.filters_mdb import del_all, find_filter, get_filters
 from database.connections_mdb import mydb, active_connection, all_connections, delete_connection, if_active, make_active, make_inactive
@@ -36,7 +40,7 @@ async def build_searching_text(message):
     if PREMIUM_AND_REFERAL_MODE and message.from_user and await is_premium_user(message.from_user.id):
         return (
             f"👑 <b>PREMIUM USER SEARCH</b> 👑\n"
-            f"⭐ {message.from_user.mention} ⭐\n\n"
+            f"⭐ {await shown_mention(message.from_user)} ⭐\n\n"
             f"<b><i>Searching For {message.text} 🔍</i></b>"
         )
     return f"<b><i>Searching For {message.text} 🔍</i></b>"
@@ -732,7 +736,12 @@ def format_file_button_text(file):
     tag = f"[S{season:02d}E{episode:02d}] " if season is not None and episode is not None else ""
     clean = re.sub(r'\[.*?\]', '', name).replace("WEBRip", "").strip()
     clean = normalize_episode_marker(clean)
-    return f"{size} ▷ {tag}{clean}"
+    # HDTC / PreDVD files show their type right after the season/episode tag
+    _pl = print_label(name)
+    ptag = f"[{_pl}] " if _pl else ""
+    if _pl:
+        clean = strip_print_tag(clean)
+    return f"{size} ▷ {tag}{ptag}{clean}"
 
 
 # ===============================
@@ -1005,7 +1014,8 @@ def filter_and_rank(files: list, search: str) -> list:
     # newest files - which go to the newest database - ended up at the very end.)
     # Equal add times keep the earlier order, then the match score breaks the tie.
     scored.sort(key=lambda x: (-added_ts(x[1]), x[0]))
-    return [f for _, f in scored]
+    # HD files first; HDTC / PreDVD prints only AFTER them (see print_type.py)
+    return order_hd_first([f for _, f in scored])
 
 
 # ===============================
@@ -1034,22 +1044,36 @@ def _prune_cache(cache, ttl):
             cache.pop(k, None)
 
 
+# At most 3 full-pool loads at the same time, so a few huge searches can never pile up
+# and overload the bot.
+_FULL_POOL_SEM = asyncio.Semaphore(3)
+
+
 async def _load_season_files(chat_id, key, search):
+    # "mkv", "720p", "x264"...: matches half the library, so only the newest
+    # GENERIC_POOL_SIZE files are taken (no 50,000-file pool, no prefix filter).
+    generic = is_generic_query(search)
     try:
-        files, _, _ = await asyncio.wait_for(
-            get_search_results(
-                chat_id, search, max_results=50000, need_count=False,
-                projection=POOL_PROJECTION,
-            ),
-            timeout=20,
-        )
+        async with _FULL_POOL_SEM:
+            files, _, _ = await asyncio.wait_for(
+                get_search_results(
+                    chat_id, search,
+                    max_results=GENERIC_POOL_SIZE if generic else 50000,
+                    need_count=False,
+                    projection=POOL_PROJECTION,
+                ),
+                timeout=8 if generic else 20,
+            )
     except Exception as e:
         logger.exception(f"get_cached_season_files timed out/failed for '{search}': {e}")
         return []
-    # filter_and_rank() runs a regex over every one of up to 50,000 names.
-    # That is pure CPU; running it inline froze the WHOLE event loop (every
-    # user's buttons) for seconds. Run it in a worker thread instead.
-    files = await asyncio.to_thread(filter_and_rank, files, search)
+    if generic:
+        files = order_hd_first(files)
+    else:
+        # filter_and_rank() runs a regex over every one of up to 50,000 names.
+        # That is pure CPU; running it inline froze the WHOLE event loop (every
+        # user's buttons) for seconds. Run it in a worker thread instead.
+        files = await asyncio.to_thread(filter_and_rank, files, search)
     SEASON_CACHE[key] = {"files": files, "ts": datetime.now().timestamp()}
     _prune_cache(SEASON_CACHE, SEASON_CACHE_TTL)
     return files
@@ -1069,6 +1093,10 @@ async def get_cached_season_files(chat_id, key, search):
     entry = SEASON_CACHE.get(key)
     if entry and (datetime.now().timestamp() - entry["ts"] < SEASON_CACHE_TTL):
         return entry["files"]
+    if is_generic_query(search):
+        quick = DISPLAY_CACHE.get(key)      # the capped list is already fetched - do not fetch it twice
+        if quick and quick["files"] and (datetime.now().timestamp() - quick["ts"] < DISPLAY_CACHE_TTL):
+            return quick["files"]
     # De-duplicate: the background warm-up started by auto_filter() and a
     # button click used to BOTH run the full 50k fetch at the same time.
     # Now the click just waits for the fetch that is already running.
@@ -1114,6 +1142,14 @@ async def _fetch_display_pool(chat_id, search, pool_size):
     # ✅ STUCK-SEARCH FIX (kept): bounded by a timeout, so a hung Mongo call
     # RAISES and give_filter()'s "Search took too long" fallback can fire
     # instead of "Searching..." sitting on screen until Mongo unsticks.
+    generic = is_generic_query(search)
+    if generic:
+        files, _, _ = await asyncio.wait_for(
+            get_search_results(chat_id, search, max_results=min(pool_size, GENERIC_POOL_SIZE),
+                               need_count=False, projection=POOL_PROJECTION),
+            timeout=8,
+        )
+        return order_hd_first(files) if files else _RawEmpty()
     files, _, _ = await asyncio.wait_for(
         get_search_results(chat_id, search, max_results=pool_size, need_count=False),
         timeout=8,
@@ -1155,6 +1191,11 @@ async def get_display_ranked_files(chat_id, key, search, pool_size=DISPLAY_POOL_
         DISPLAY_CACHE[key] = {"files": [], "ts": datetime.now().timestamp()}
         _prune_cache(DISPLAY_CACHE, DISPLAY_CACHE_TTL)
         return []
+    if is_generic_query(search):
+        # The capped list IS the whole result - never start the 50,000-file pool for it.
+        DISPLAY_CACHE[key] = {"files": files, "ts": datetime.now().timestamp()}
+        _prune_cache(DISPLAY_CACHE, DISPLAY_CACHE_TTL)
+        return files
     full_task = _season_task(chat_id, key, search)
     if wait:
         # give the full pool a short moment (exact page count); otherwise show the quick list
@@ -2553,6 +2594,15 @@ async def filter_qualities_cb_handler(client: Client, query: CallbackQuery):
                 
 @Client.on_callback_query(group=1)
 async def cb_handler(client: Client, query: CallbackQuery):
+    if not temp.U_NAME:
+        # A button pressed in the first seconds after a restart: the bot's username is not loaded
+        # yet, so the file link would be https://telegram.me/None?... (400 URL_INVALID). Load it now.
+        try:
+            _me = await client.get_me()
+            temp.U_NAME, temp.B_NAME = _me.username, _me.first_name
+            temp.B_LINK = f"https://t.me/{_me.username}"
+        except Exception:
+            return await query.answer("⏳ The bot is starting, please try again in a few seconds.", show_alert=True)
     if query.data == "close_data":
         await query.message.delete()
     elif query.data == "get_trail":
@@ -3355,7 +3405,7 @@ async def cb_handler(client: Client, query: CallbackQuery):
             InputMediaPhoto(random.choice(PICS))
         )
         await query.message.edit_text(
-            text=script.START_TXT.format(query.from_user.mention, temp.U_NAME, temp.B_NAME),
+            text=script.START_TXT.format(await shown_mention(query.from_user), temp.U_NAME, temp.B_NAME),
             reply_markup=reply_markup,
             parse_mode=enums.ParseMode.HTML
         )
@@ -4322,7 +4372,7 @@ async def auto_filter(client, name, msg, reply_msg, ai_search, spoll=False, from
     # group, it's fetched in the BACKGROUND afterward (with a timeout)
     # and the message quietly upgrades in place with the poster/plot/cast
     # once it's ready — so results always show promptly either way.
-    user_mention = message.from_user.mention if message.from_user else "Anonymous"
+    user_mention = (await shown_mention(message.from_user)) if message.from_user else "Anonymous"
     if settings["button"]:
         cap = premium_badge + f"<b>🍃 Tʜᴇ Rᴇꜱᴜʟᴛꜱ Fᴏʀ ➤ {search}\n🍃 Rᴇǫᴜᴇsᴛᴇᴅ Bʏ ➤ {user_mention}\n🍃 ʀᴇsᴜʟᴛ sʜᴏᴡ ɪɴ ➤ {remaining_seconds} sᴇᴄᴏɴᴅs\n🍃 ᴘᴏᴡᴇʀᴇᴅ ʙʏ ➤ {message.chat.title}</b>"
     else:
@@ -4332,6 +4382,7 @@ async def auto_filter(client, name, msg, reply_msg, ai_search, spoll=False, from
             cap += f"<b>➤ <a href='https://telegram.me/{temp.U_NAME}?start=files_{file['file_id']}'>[{get_size(file['file_size'])}] {' '.join(filter(lambda x: not x.startswith('[') and not x.startswith('@') and not x.startswith('www.'), normalize_episode_marker(file['file_name']).split()))}</a></b>\n"
 
     fuk = await reply_msg.edit_text(text=cap, reply_markup=InlineKeyboardMarkup(btn), disable_web_page_preview=True)
+    track_request(client, message, fuk)     # user deletes their search -> their tag becomes "Goflix Private"
 
     async def _auto_delete(sent_msg):
         try:
@@ -4397,6 +4448,9 @@ async def auto_filter(client, name, msg, reply_msg, ai_search, spoll=False, from
         )
         if message.from_user:
             temp.IMDB_CAP[message.from_user.id] = upgraded_cap
+        upgraded_cap = await apply_identity(upgraded_cap, message.from_user)     # logged-in account -> premium account's name
+        # if the user already deleted their search, the upgraded result must not bring their tag back
+        upgraded_cap = hide_if_private(fuk, upgraded_cap, message.from_user.id if message.from_user else None)
         if not settings["button"]:
             upgraded_cap += "<b>\n\n<u>🍿 Your Movie Files 👇</u></b>\n"
             for file in files:
@@ -4405,6 +4459,7 @@ async def auto_filter(client, name, msg, reply_msg, ai_search, spoll=False, from
         if imdb.get('poster'):
             try:
                 hehe = await message.reply_photo(photo=imdb.get('poster'), caption=upgraded_cap, reply_markup=InlineKeyboardMarkup(btn))
+                track_request(client, message, hehe)
                 await fuk.delete()
                 await _auto_delete(hehe)
                 return
@@ -4412,6 +4467,7 @@ async def auto_filter(client, name, msg, reply_msg, ai_search, spoll=False, from
                 try:
                     poster = imdb.get('poster').replace('.jpg', "._V1_UX360.jpg")
                     hmm = await message.reply_photo(photo=poster, caption=upgraded_cap, reply_markup=InlineKeyboardMarkup(btn))
+                    track_request(client, message, hmm)
                     await fuk.delete()
                     await _auto_delete(hmm)
                     return

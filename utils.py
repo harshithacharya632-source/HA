@@ -1,5 +1,7 @@
 import logging, asyncio, os, re, random, pytz, aiohttp, requests, string, json, http.client
 from info import *
+from private_req import hide_if_private
+from login_identity import apply_identity
 from imdb import Cinemagoer
 from pyrogram.types import Message, InlineKeyboardButton, InlineKeyboardMarkup
 from pyrogram import enums
@@ -28,7 +30,7 @@ TOKENS = {}
 # resolve straight to the final deep link almost instantly — a genuine
 # shortener flow always takes real human time.
 TOKEN_ISSUED_AT = {}
-MIN_VERIFY_SECONDS = 100  # verifications completed faster than this (seconds) are flagged as bypassed
+MIN_VERIFY_SECONDS = int(os.environ.get('MIN_VERIFY_SECONDS', 50))  # verifications completed faster than this (seconds) are flagged as bypassed (was 100; Koyeb env var MIN_VERIFY_SECONDS changes it)
 VERIFIED = {}
 # Remembers the deep-link payload (e.g. "file_XXXX") a user was trying to
 # open right before they got sent to verify. So once verification succeeds,
@@ -855,7 +857,9 @@ async def get_cap(settings, remaining_seconds, files, query, total_results, sear
         cap += "<b><u>Your Movie Files</u></b>\n\n"
         for file in files:
             cap += f"<b><a href='{short_links[file['file_id']]}'>[{get_size(file['file_size'])}] {' '.join(filter(lambda x: not x.startswith('[') and not x.startswith('@') and not x.startswith('www.'), file['file_name'].split()))}\n\n</a></b>"
-    return cap
+    cap = await apply_identity(cap, query.from_user)      # logged-in account -> premium account's name
+    # requester deleted their search text -> keep their tag hidden ("Goflix Private")
+    return hide_if_private(query.message, cap, query.from_user.id)
 
 
 async def get_seconds(time_string):

@@ -56,6 +56,16 @@ if AdminBot:
 ppath = "plugins/*.py"
 files = glob.glob(ppath)
 TechVJBot.start()
+# Set the bot's username right after login - BEFORE the plugin loading in start() below is finished.
+# A button pressed in the first seconds after a restart used to build
+# "https://telegram.me/None?start=..." and Telegram answered 400 URL_INVALID.
+try:
+    temp.U_NAME = TechVJBot.me.username
+    temp.B_NAME = TechVJBot.me.first_name
+    temp.B_LINK = f"https://t.me/{TechVJBot.me.username}"
+    temp.ME = TechVJBot.me.id
+except Exception:
+    pass            # start() below still sets all of these
 if AdminBot:
     AdminBot.start()
 loop = asyncio.get_event_loop()
