@@ -20,12 +20,19 @@ What changes for the user
      - otherwise       -> up to 5 "did you mean" buttons, best first.  Every button is a title that
                           exists in the library (the old ones came from IMDb and often found nothing).
 4. Season / episode / quality screens only use the files that START with the title, so the new
-   "related" files never leak into them.
+   "related" files never leak into them.  When the search is exactly the name of a series
+   ("From"), the season list shows only that series - not "Notes from the Last Row" or an episode
+   called "From The Ashes" of some other show.
+5. The EXACT title comes first ("From" before "From Friend to Fiance"), newest first inside each group.
+6. A first page that would only hold junk (the quick list found no real match) waits for the full
+   list instead, so page 1 is never garbage and "1/126" does not turn into "2/2" on NEXT.
 
 Settings (all optional, Koyeb environment variables)
     SEARCH_TAGS=piro,tamilmv   channel names to always ignore at the start of a file name
     SPELL_AUTOFIX=0            never auto-correct, only show the "did you mean" buttons
     SPELL_LIBRARY_LIMIT=40000  newest files read from EACH file database for the title list
+    JUNK_POOL_WAIT=10          seconds page 1 may wait for the full list when the quick list is junk only
+                               (0 = never wait, show the quick list as before)
 
 This file never raises while loading: if pm_filter.py is not what it expects, a warning is logged and
 the bot keeps working exactly as before.  The matching logic is in smart_search.py.
@@ -43,6 +50,7 @@ logger = logging.getLogger(__name__)
 LIB_TTL = 3600                                                    # reload the title list every hour
 LIB_LIMIT = int(os.environ.get("SPELL_LIBRARY_LIMIT", 40000))     # newest files read from EACH file database
 LOCAL_SPELL_WAIT = 1.2      # seconds the title lookup may take before "not found" is shown first
+JUNK_POOL_WAIT = float(os.environ.get("JUNK_POOL_WAIT", 10))   # see get_display_ranked_files() below
 
 
 def _install(pf):
@@ -51,11 +59,12 @@ def _install(pf):
         return
     for need in ("filter_and_rank", "get_cached_season_files", "get_ranked_page", "advantage_spell_chok",
                  "auto_filter", "_normalize_season_episode", "file_cols", "DB_EXECUTOR", "added_ts",
-                 "order_hd_first", "script", "SPELL_CHECK"):
+                 "order_hd_first", "script", "SPELL_CHECK", "get_display_ranked_files",
+                 "_SEASON_INFLIGHT", "_fresh_full_pool", "is_generic_query", "extract_season"):
         if not hasattr(pf, need):
             raise RuntimeError(f"pm_filter has no '{need}' - search upgrade not installed")
 
-    from smart_search import LibraryIndex, learn, rank_tiers, set_tags
+    from smart_search import LibraryIndex, exact_flags, learn, rank_tiers, set_tags
 
     # ------------------------------------------------------------------
     #  1) RANKING:  prefix first, related after
@@ -65,15 +74,19 @@ def _install(pf):
         tier 1 = starts 1-3 words in, tier 2 = inside the title (related),
         tier 3 = only in the junk after the title (listed only if nothing better exists).
         Newest first inside a tier, HD before HDTC / PreDVD."""
-        tiers = rank_tiers([f.get("file_name") or "" for f in files], search)
+        names = [f.get("file_name") or "" for f in files]
+        tiers = rank_tiers(names, search)
+        exact = exact_flags(names, search)
         buckets = ([], [], [], [])
-        for f, t in zip(files, tiers):
+        for f, t, e in zip(files, tiers, exact):
             f["_tier"] = t
+            f["_exact"] = e
             buckets[t].append(f)
         keep = buckets[:3] if (buckets[0] or buckets[1] or buckets[2]) else buckets[3:]
         out = []
         for bucket in keep:
             bucket.sort(key=lambda f: -pf.added_ts(f))        # newest first (stable)
+            bucket.sort(key=lambda f: 0 if f.get("_exact") else 1)   # the exact title ("From") before "From Friend to Fiance"
             out.extend(pf.order_hd_first(bucket))
         return out
 
@@ -82,6 +95,13 @@ def _install(pf):
         If there are none, the whole list is used so those screens are never empty."""
         if not files:
             return files
+        # The search is exactly the name of a series that has season files ("From" -> From S04E01):
+        # use only that series. Other titles that merely contain the word ("Notes from the Last
+        # Row S01") must not add their seasons to the Series list.
+        series = [f for f in files
+                  if f.get("_exact") and f.get("_tier", 0) == 0 and pf.extract_season(f.get("file_name") or "")]
+        if series:
+            return [f for f in files if f.get("_exact") and f.get("_tier", 0) == 0]
         kept = [f for f in files if f.get("_tier", 0) <= 1]
         return kept or files
 
@@ -163,6 +183,29 @@ def _install(pf):
                 res = await loop.run_in_executor(None, fresh.resolve, query)
         return res
 
+    orig_display = pf.get_display_ranked_files
+
+    async def get_display_ranked_files(chat_id, key, search, pool_size=pf.DISPLAY_POOL_SIZE, wait=pf.FULL_POOL_WAIT):
+        """The quick list only looks at the newest ~500 raw matches per database. For a loose search
+        ("o m" matches every file with an o ... .mkv) those hold nothing but junk (tier 3) while the
+        real matches are older: page 1 showed ~1000 junk files ("1/126"), and NEXT - which waits for
+        the full list - suddenly showed the real, tiny list ("2/2"). When the quick list has no
+        real match, wait for the full list first so page 1 and NEXT agree."""
+        files = await orig_display(chat_id, key, search, pool_size=pool_size, wait=wait)
+        if not files or JUNK_POOL_WAIT <= 0 or pf.is_generic_query(search):
+            return files
+        if pf._fresh_full_pool(key) is not None:
+            return files                                   # this IS the full list
+        if any(f.get("_tier", 0) < 3 for f in files):
+            return files                                   # the quick list has real matches
+        task = pf._SEASON_INFLIGHT.get(key)
+        if task is not None:
+            await asyncio.wait({task}, timeout=JUNK_POOL_WAIT)
+            full = pf._fresh_full_pool(key)
+            if full:
+                return full
+        return files
+
     orig_page = pf.get_ranked_page
 
     async def get_ranked_page(*args, **kwargs):
@@ -242,6 +285,14 @@ def _install(pf):
             pf.logger.exception(e)
             res = None
 
+        try:
+            lib = LIB["index"]
+            print(f"[smart-search] spell '{mv_rqst}': library={len(lib) if lib is not None else 'NOT LOADED'} titles, "
+                  f"autofix={getattr(res, 'autofix', None)!r}, "
+                  f"suggestions={[x[1] for x in (getattr(res, 'suggestions', None) or [])]}")
+        except Exception:
+            pass
+
         # A clear typo of one title: search the corrected name and show the results right away.
         if res and res.autofix:
             try:
@@ -318,6 +369,7 @@ def _install(pf):
 
     # ------------------------------------------------------------------
     pf.filter_and_rank = filter_and_rank
+    pf.get_display_ranked_files = get_display_ranked_files
     pf.get_cached_season_files = get_cached_season_files
     pf.get_ranked_page = get_ranked_page
     pf.advantage_spell_chok = advantage_spell_chok
