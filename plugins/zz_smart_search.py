@@ -32,7 +32,13 @@ What changes for the user
    series itself is not available.  (A title word like "from" used to be mistaken for a channel name, so
    "From.2022.S01E01" was not recognised as exactly "From".)
 
+8. LOOSE SEARCHES ("o m").  When the quick list holds only junk, the files whose title STARTS with the
+   search are looked up directly in every file database (a couple of seconds, shared by everyone who
+   searches the same) instead of waiting 10+ seconds for the full list and showing junk first.
+
 Settings (all optional, Koyeb environment variables)
+    PREFIX_SCAN_LIMIT=3000     files read per database by that direct lookup (0 = switch rule 8 off)
+    PREFIX_MAX_MS=8000         milliseconds the direct lookup may take per database
     SERIES_EXACT_ONLY=0        switch rule 7 off (exact series first, but the longer titles stay in the list)
     EXACT_POOL_WAIT=5          seconds page 1 may wait for the full list to find the exact series (0 = never wait)
     SEARCH_TAGS=piro,tamilmv   channel names to always ignore at the start of a file name
@@ -48,6 +54,7 @@ import asyncio
 import importlib
 import logging
 import os
+import re
 import sys
 from datetime import datetime
 from types import SimpleNamespace
@@ -59,7 +66,15 @@ LIB_LIMIT = int(os.environ.get("SPELL_LIBRARY_LIMIT", 40000))     # newest files
 LOCAL_SPELL_WAIT = 1.2      # seconds the title lookup may take before "not found" is shown first
 JUNK_POOL_WAIT = float(os.environ.get("JUNK_POOL_WAIT", 10))   # see get_display_ranked_files() below
 SERIES_EXACT_ONLY = os.environ.get("SERIES_EXACT_ONLY", "1").strip().lower() not in ("0", "false", "no", "off")
+PREFIX_SCAN_LIMIT = int(os.environ.get("PREFIX_SCAN_LIMIT", 3000))   # files read per database by the direct lookup (0 = off)
+PREFIX_MAX_MS = int(os.environ.get("PREFIX_MAX_MS", 8000))       # time the direct lookup may take per database
+PREFIX_TTL = 600                                                  # same search by anyone: reuse the answer for 10 minutes
 EXACT_POOL_WAIT = float(os.environ.get("EXACT_POOL_WAIT", 5))   # seconds page 1 may wait for the full list to find the exact series
+
+
+def pattern_words(search):
+    from smart_search import make_query
+    return make_query(search).core
 
 
 def _install(pf):
@@ -73,7 +88,7 @@ def _install(pf):
         if not hasattr(pf, need):
             raise RuntimeError(f"pm_filter has no '{need}' - search upgrade not installed")
 
-    from smart_search import LibraryIndex, exact_flags, learn, rank_tiers, set_tags
+    from smart_search import LibraryIndex, exact_flags, learn, rank_tiers, set_tags, prefix_regex, make_query
     from smart_search import _analyze
 
     def _analyze_title(name):
@@ -216,12 +231,64 @@ def _install(pf):
 
     orig_display = pf.get_display_ranked_files
 
+    # ---- direct "starts with" lookup, for searches the quick list answers with junk only ----------
+    PFX = {"q": {}, "k": {}}          # normalised search -> (time, files)   /   result key -> files
+
+    def _prefix_scan(rx, limit):
+        """Blocking: files whose name starts with the search, from EVERY file database."""
+        out = []
+        for collection in pf.file_cols:
+            try:
+                cur = (collection.find({"file_name": rx}).sort("_id", -1).limit(limit).max_time_ms(PREFIX_MAX_MS))
+                out.extend(cur)
+            except Exception as e:
+                print(f"[smart-search] prefix lookup skipped on {getattr(collection, 'full_name', collection)}: {e}")
+        return out
+
+    async def _prefix_pool(search):
+        """Ranked list of the files whose title starts with `search`, or [] (nothing / too loose / failed)."""
+        if PREFIX_SCAN_LIMIT <= 0:
+            return []
+        pattern = prefix_regex(search)
+        if not pattern:
+            return []
+        norm = " ".join(pattern_words(search))
+        hit = PFX["q"].get(norm)
+        now = datetime.now().timestamp()
+        if hit and now - hit[0] < PREFIX_TTL:
+            return hit[1]
+        loop = asyncio.get_running_loop()
+        try:
+            rx = re.compile(pattern, flags=re.IGNORECASE)
+            raw = await asyncio.wait_for(loop.run_in_executor(pf.DB_EXECUTOR, _prefix_scan, rx, PREFIX_SCAN_LIMIT),
+                                         timeout=PREFIX_MAX_MS / 1000 + 2)
+        except Exception as e:
+            print(f"[smart-search] prefix lookup failed for '{search}': {e!r}")
+            return []
+        if not raw:
+            ranked = []
+        else:
+            raw.sort(key=lambda f: -pf.added_ts(f))
+            ranked = await asyncio.to_thread(pf.filter_and_rank, raw, search)
+            if not any(f.get("_tier", 0) < 3 for f in ranked):
+                ranked = []
+        PFX["q"][norm] = (now, ranked)
+        if len(PFX["q"]) > 200:
+            for k in sorted(PFX["q"], key=lambda x: PFX["q"][x][0])[:100]:
+                PFX["q"].pop(k, None)
+        print(f"[smart-search] prefix lookup '{search}': {len(raw)} raw -> {len(ranked)} listed")
+        return ranked
+
     async def get_display_ranked_files(chat_id, key, search, pool_size=pf.DISPLAY_POOL_SIZE, wait=pf.FULL_POOL_WAIT):
         """The quick list only looks at the newest ~500 raw matches per database. For a loose search
-        ("o m" matches every file with an o ... .mkv) those hold nothing but junk (tier 3) while the
-        real matches are older: page 1 showed ~1000 junk files ("1/126"), and NEXT - which waits for
-        the full list - suddenly showed the real, tiny list ("2/2"). When the quick list has no
-        real match, wait for the full list first so page 1 and NEXT agree."""
+        (\"o m\" matches every file with an o ... .mkv) those hold nothing but junk (tier 3) while the
+        real matches are older: page 1 showed ~1000 junk files (\"1/112\"), and NEXT - which waits for
+        the full list - suddenly showed the real, tiny list (\"2/2\"), and the search took 12 seconds.
+        When the quick list has no real match, the files that START with the search are looked up
+        directly (a couple of seconds); only if that finds nothing the full list is waited for."""
+        pinned = PFX["k"].get(key)
+        if pinned is not None:                              # page 1 already used the direct lookup
+            return pinned
         files = await orig_display(chat_id, key, search, pool_size=pool_size, wait=wait)
         if not files or JUNK_POOL_WAIT <= 0 or pf.is_generic_query(search):
             return files
@@ -240,6 +307,14 @@ def _install(pf):
                     if full:
                         return full
             return files
+        # Quick list = junk only.
+        direct = await _prefix_pool(search)
+        if direct:
+            PFX["k"][key] = direct
+            if len(PFX["k"]) > 150:
+                for k in list(PFX["k"])[:50]:
+                    PFX["k"].pop(k, None)
+            return direct
         task = pf._SEASON_INFLIGHT.get(key)
         if task is not None:
             await asyncio.wait({task}, timeout=JUNK_POOL_WAIT)
