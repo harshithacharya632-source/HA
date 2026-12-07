@@ -343,17 +343,49 @@ def _install(pf):
     #      words the user typed are read from the database and the same typo resolver runs on them.
     # ------------------------------------------------------------------
     LIVE = {}                            # normalised search -> (time, Resolution or None)
+    _ALPHA = "abcdefghijklmnopqrstuvwxyz"
+    _H_AFTER = frozenset("bcdgjkpst")    # Indian spellings add / drop an "h" after these: dh bh gh jh kh ph sh th ch
 
-    def _live_names(search):
-        names = []
-        for collection in pf.file_cols:
-            try:
-                cur = (collection.find({"$text": {"$search": search}}, {"file_name": 1})
-                       .sort("_id", -1).limit(LIVE_SPELL_LIMIT).max_time_ms(LIVE_SPELL_MAX_MS))
-                names.extend(d["file_name"] for d in cur if d.get("file_name"))
-            except Exception as e:                 # no text index / slow / unreachable: skip this database
-                print(f"[smart-search] direct title lookup skipped on {getattr(collection, 'full_name', collection)}: {e}")
-        return names
+    def _spellings(word):
+        """The typed word + every spelling ONE typo away (missing / extra / wrong letter, two letters
+        swapped) + its "h" spellings (durandar -> dhurandhar). The text index only knows whole words, so
+        these are the words it is asked for: 'dhurandar' is in no file name, 'dhurandhar' is."""
+        out = {word}
+        if not word.isalpha() or len(word) < 5:
+            return out
+        n = len(word)
+        for i in range(n + 1):
+            for c in _ALPHA:
+                out.add(word[:i] + c + word[i:])                       # extra letter
+        for i in range(n):
+            out.add(word[:i] + word[i + 1:])                           # missing letter
+            for c in _ALPHA:
+                if c != word[i]:
+                    out.add(word[:i] + c + word[i + 1:])               # wrong letter
+            if i + 1 < n:
+                out.add(word[:i] + word[i + 1] + word[i] + word[i + 2:])   # two letters swapped
+        spots = [i for i, c in enumerate(word) if c in _H_AFTER][:5]
+        for mask in range(1, 1 << len(spots)):                         # every combination of h added / dropped
+            w = word
+            for bit, i in reversed(list(enumerate(spots))):
+                if mask >> bit & 1:
+                    w = w[:i + 1] + w[i + 2:] if w[i + 1:i + 2] == "h" else w[:i + 1] + "h" + w[i + 1:]
+            out.add(w)
+            for i, c in enumerate(w):                                  # ... and one vowel mixed up on top of that
+                if c in "aeiou":
+                    for v in "aeiou":
+                        if v != c:
+                            out.add(w[:i] + v + w[i + 1:])
+        return {w for w in out if len(w) >= 3}
+
+    def _live_query(collection, search):
+        try:
+            cur = (collection.find({"$text": {"$search": search}}, {"file_name": 1})
+                   .sort("_id", -1).limit(LIVE_SPELL_LIMIT).max_time_ms(LIVE_SPELL_MAX_MS))
+            return [d["file_name"] for d in cur if d.get("file_name")]
+        except Exception as e:                     # no text index / slow / unreachable: skip this one
+            print(f"[smart-search] direct title lookup skipped on {getattr(collection, 'full_name', collection)}: {e}")
+            return []
 
     async def _live_resolve(query):
         """Resolution found by reading the library directly, or None."""
@@ -370,7 +402,7 @@ def _install(pf):
             w = t.replace("'", "")
             if len(w) >= 3 and w.isalnum() and w not in skip and w not in words:
                 words.append(w)
-        words = words[:6]
+        words = sorted(words, key=len, reverse=True)[:3]           # the 3 longest words say the most
         if not words:
             return None
         norm = " ".join(words)
@@ -381,8 +413,14 @@ def _install(pf):
         loop = asyncio.get_running_loop()
         res = None
         try:
-            names = await asyncio.wait_for(loop.run_in_executor(pf.DB_EXECUTOR, _live_names, norm),
+            # One lookup per typed word (and per database, all at the same time): a title with one
+            # misspelled word is found through the words that are right AND through the spellings of
+            # the wrong one.
+            jobs = [loop.run_in_executor(pf.DB_EXECUTOR, _live_query, c, " ".join(sorted(_spellings(w))))
+                    for w in words for c in pf.file_cols]
+            parts = await asyncio.wait_for(asyncio.gather(*jobs, return_exceptions=True),
                                            timeout=LIVE_SPELL_MAX_MS / 1000 + 3)
+            names = [n for part in parts if isinstance(part, list) for n in part]
             if names:
                 tags = get_tags()
                 index = await loop.run_in_executor(None, LibraryIndex, names, tags)
