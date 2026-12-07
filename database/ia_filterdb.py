@@ -285,6 +285,30 @@ with would you your yours yourself yourselves
 _WORD_SPLIT_RE = re.compile(r"[\s.+\-_]+")
 
 
+# Season / episode words (S04, E01, EP01). The text index only knows WHOLE words and a file is
+# called "From S04E01", not "From S04" - so these words must never be REQUIRED through the index
+# (that is what limited "from s04" to the few files named "From S04 Complete ..."). The regex that
+# runs on top of the index already matches them ("s04" inside "S04E01").
+_SEASON_MARK_RE = re.compile(r"^s\d{1,3}$")
+_EPISODE_MARK_RE = re.compile(r"^(?:e|ep)\d{1,3}$")
+
+
+class _AnyOf(list):
+    """A term set where ONE of the words is enough (OR). Used for a series whose name the index
+    ignores ("from", "you" are stop words): any file with an S04Exx word is a candidate and
+    the regex then keeps only the series that was typed."""
+
+
+def _season_tokens(marker):
+    """s04 -> s04, s04e01 ... s04e99 (the whole words the index knows for that season)."""
+    out = [marker]
+    for e in range(1, 100):
+        out.append(f"{marker}e{e:02d}")
+        if e < 10:
+            out.append(f"{marker}e{e}")
+    return out
+
+
 def _text_term_sets(query):
     """Which words may be required through the text index, most strict first.
 
@@ -292,16 +316,24 @@ def _text_term_sets(query):
     that follows accepts a half-typed LAST word ("avengers end" -> Endgame). So the strict
     set uses every usable word; if that finds nothing and the query has more than one word,
     a second set without the last word is tried. Words with symbols or combining marks (Indic scripts),
-    one-letter words and stop words are left to the regex.  [] = use the regex scan."""
+    one-letter words, stop words and season / episode words (S04, E01) are left to the regex.
+    A series whose name is a stop word ("from s04") uses every S04Exx word instead (_AnyOf).
+    [] = use the regex scan."""
     words = [w for w in _WORD_SPLIT_RE.split(query.lower()) if w]
+    marks = [w for w in words if _SEASON_MARK_RE.match(w) or _EPISODE_MARK_RE.match(w)]
+    real = [w for w in words if w not in marks]
+    if not real:                       # only "s04" / "e01" typed: nothing else to look for
+        real = words
+        marks = []
     usable = []
-    for w in words:
+    for w in real:
         if w.isalnum() and len(w) >= 2 and w not in _TEXT_STOPWORDS and w not in usable:
             usable.append(w)
     if not usable:
-        return []
+        season = next((w for w in marks if _SEASON_MARK_RE.match(w)), None)
+        return [_AnyOf(_season_tokens(season))] if season else []
     sets = [usable]
-    if len(words) > 1 and len(usable) > 1 and words[-1] == usable[-1]:
+    if len(real) > 1 and len(usable) > 1 and real[-1] == usable[-1]:
         sets.append(usable[:-1])
     return sets
 
@@ -370,8 +402,12 @@ async def get_search_results(chat_id, query, file_type=None, max_results=10, off
             # thread as a single unit below.
             dense_key = frozenset(terms) if terms else None
             if terms and not _is_dense(dense_key):
+                if isinstance(terms, _AnyOf):       # OR: any one of the S04Exx words
+                    search_text = ' '.join(terms)
+                else:                               # AND: every word must be in the file name
+                    search_text = ' '.join(f'"{t}"' for t in terms)
                 text_filter = {
-                    '$text': {'$search': ' '.join(f'"{t}"' for t in terms)},
+                    '$text': {'$search': search_text},
                     'file_name': regex,
                 }
                 started = time.perf_counter()

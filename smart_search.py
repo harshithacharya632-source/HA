@@ -576,14 +576,13 @@ class LibraryIndex:
 
     # ---- score one stem ---------------------------------------------------
     @staticmethod
-    def _score(qn, qg, qp, st):
-        """Best (score, k, j, reordered) for the typed name against this title.
-        k = leading words skipped (an unknown channel tag), j = end word of the matched window."""
-        T, P = st.n, st.pt
+    def _windows(qn, qg, qp, T, P, kmax):
+        """Best (score, k, j, 0) of the typed name against any window of the title words T / P
+        (k = leading words skipped, j = end word of the window), or None."""
         nq, lq = len(qn), len(qg)
         short = lq <= 4
         best = None
-        for k in range(0, min(3, len(T))):
+        for k in range(0, min(kmax, len(T))):
             if k and T[k - 1].isdigit():          # a number is part of a title, never a channel tag
                 break
             acc_g, acc_p = "", ""
@@ -610,6 +609,32 @@ class LibraryIndex:
                     s += 0.03 if k == 0 else 0.0
                     if best is None or s > best[0]:
                         best = (min(s, 1.0), k, j + 1, 0)
+        return best
+
+    @staticmethod
+    def _score(qn, qg, qp, st):
+        """Best (score, k, j, reordered) for the typed name against this title.
+        k = leading words skipped (an unknown channel tag), j = end word of the matched window.
+        reordered: 0 normal, 1 words in another order, 2 little words (the / a / an) left out or
+        added by the user - such a match is only ever SUGGESTED, never searched automatically."""
+        T, P = st.n, st.pt
+        nq = len(qn)
+        best = LibraryIndex._windows(qn, qg, qp, T, P, 3)
+        # "house of dragan" for "House of the Dragon": the little words do not count, so compare
+        # both sides without them. (Without this the match only worked through a lucky phonetic
+        # coincidence: 4 edits is more than a 16-letter name may have.)
+        keep = [i for i, t in enumerate(T) if t not in _ARTICLES]
+        qn2 = [w for w in qn if w not in _ARTICLES]
+        if qn2 and len(qn2) >= 2 and (len(keep) < len(T) or len(qn2) < nq):
+            T2 = [T[i] for i in keep]
+            if T2:
+                qg2 = "".join(qn2)
+                qp2 = "".join(phon(t) for t in qn2)
+                sb = LibraryIndex._windows(qn2, qg2, qp2, T2, [P[i] for i in keep], 1)
+                if sb:
+                    soft = sb[0] * 0.97
+                    if best is None or soft > best[0] + 0.02:
+                        best = (min(soft, 1.0), 0, len(T), 2)
         if nq >= 2 and len(T) >= nq:                             # words in another order
             ss = sim("".join(sorted(qn)), "".join(sorted(T[:nq]))) * 0.93
             if ss > 0 and (best is None or ss > best[0]):
@@ -655,6 +680,8 @@ class LibraryIndex:
 
         if AUTOFIX_ON and len(qg) >= AUTO_MIN_LEN and best_score >= (AUTO_MIN if len(qg) < AUTO_LONG_LEN else AUTO_MIN_LONG):
             s, cnt, idx, k, j, reordered = scored[0]
+            if reordered == 2:                    # the user left out / added "the": ask, do not guess
+                return res
             kk = 0 if all(t in _ARTICLES for t in self.stems[idx].n[:k]) else k
             corrected = " ".join(self.stems[idx].raw[kk:j])
             # Every typed word is a real library word, only that combination does not exist

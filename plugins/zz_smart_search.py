@@ -46,6 +46,10 @@ Settings (all optional, Koyeb environment variables)
     SPELL_LIBRARY_LIMIT=40000  newest files read from EACH file database for the title list
     JUNK_POOL_WAIT=10          seconds page 1 may wait for the full list when the quick list is junk only
                                (0 = never wait, show the quick list as before)
+    LIVE_SPELL_LIMIT=4000      files read per database by the direct title lookup that runs when the title
+                               list (SPELL_LIBRARY_LIMIT) has nothing close - finds OLD titles that are not
+                               in the list (0 = switch it off)
+    LIVE_SPELL_MAX_MS=4000     milliseconds that direct lookup may take per database
 
 This file never raises while loading: if pm_filter.py is not what it expects, a warning is logged and
 the bot keeps working exactly as before.  The matching logic is in smart_search.py.
@@ -70,6 +74,9 @@ PREFIX_SCAN_LIMIT = int(os.environ.get("PREFIX_SCAN_LIMIT", 3000))   # files rea
 PREFIX_MAX_MS = int(os.environ.get("PREFIX_MAX_MS", 8000))       # time the direct lookup may take per database
 PREFIX_TTL = 600                                                  # same search by anyone: reuse the answer for 10 minutes
 EXACT_POOL_WAIT = float(os.environ.get("EXACT_POOL_WAIT", 5))   # seconds page 1 may wait for the full list to find the exact series
+LIVE_SPELL_LIMIT = int(os.environ.get("LIVE_SPELL_LIMIT", 4000))     # files read per database by the direct title lookup (0 = off)
+LIVE_SPELL_MAX_MS = int(os.environ.get("LIVE_SPELL_MAX_MS", 4000))   # time that lookup may take per database
+LIVE_TTL = 600                                                        # same misspelling by anyone: reuse the answer for 10 minutes
 
 
 def pattern_words(search):
@@ -330,6 +337,69 @@ def _install(pf):
         return await orig_page(*args, **kwargs)
 
     # ------------------------------------------------------------------
+    #  2b) OLD TITLES: the title list above only holds the newest SPELL_LIBRARY_LIMIT files of each
+    #      database, so a series uploaded long ago ("House of the Dragon") is not in it and its
+    #      misspelling got no suggestion. When the list has nothing close, the files that contain the
+    #      words the user typed are read from the database and the same typo resolver runs on them.
+    # ------------------------------------------------------------------
+    LIVE = {}                            # normalised search -> (time, Resolution or None)
+
+    def _live_names(search):
+        names = []
+        for collection in pf.file_cols:
+            try:
+                cur = (collection.find({"$text": {"$search": search}}, {"file_name": 1})
+                       .sort("_id", -1).limit(LIVE_SPELL_LIMIT).max_time_ms(LIVE_SPELL_MAX_MS))
+                names.extend(d["file_name"] for d in cur if d.get("file_name"))
+            except Exception as e:                 # no text index / slow / unreachable: skip this database
+                print(f"[smart-search] direct title lookup skipped on {getattr(collection, 'full_name', collection)}: {e}")
+        return names
+
+    async def _live_resolve(query):
+        """Resolution found by reading the library directly, or None."""
+        if LIVE_SPELL_LIMIT <= 0:
+            return None
+        from smart_search import split_query, get_tags
+        try:
+            skip = importlib.import_module("database.ia_filterdb")._TEXT_STOPWORDS
+        except Exception:
+            skip = frozenset()
+        title_raw, _suffix = split_query(query)
+        words = []
+        for t in title_raw:
+            w = t.replace("'", "")
+            if len(w) >= 3 and w.isalnum() and w not in skip and w not in words:
+                words.append(w)
+        words = words[:6]
+        if not words:
+            return None
+        norm = " ".join(words)
+        now = datetime.now().timestamp()
+        hit = LIVE.get(norm)
+        if hit and now - hit[0] < LIVE_TTL:
+            return hit[1]
+        loop = asyncio.get_running_loop()
+        res = None
+        try:
+            names = await asyncio.wait_for(loop.run_in_executor(pf.DB_EXECUTOR, _live_names, norm),
+                                           timeout=LIVE_SPELL_MAX_MS / 1000 + 3)
+            if names:
+                tags = get_tags()
+                index = await loop.run_in_executor(None, LibraryIndex, names, tags)
+                res = await loop.run_in_executor(None, index.resolve, query)
+            print(f"[smart-search] direct title lookup '{query}': {len(names)} files read -> "
+                  f"autofix={getattr(res, 'autofix', None)!r}, "
+                  f"suggestions={[x[1] for x in (getattr(res, 'suggestions', None) or [])]}")
+        except Exception as e:
+            print(f"[smart-search] direct title lookup failed for '{query}': {e!r}")
+            return None
+        LIVE[norm] = (now, res or None)
+        if len(LIVE) > 200:
+            for k in sorted(LIVE, key=lambda x: LIVE[x][0])[:100]:
+                LIVE.pop(k, None)
+        return res or None
+
+    # ------------------------------------------------------------------
     #  3) NOTHING FOUND:  typo correction / "did you mean"
     # ------------------------------------------------------------------
     class _FixedSearchQuery:
@@ -421,6 +491,27 @@ def _install(pf):
         labels = []
         if res and res.suggestions:
             labels = [label for label, _search, _score in res.suggestions]
+
+        # Nothing close in the title list: it only knows the newest files, so look for an OLDER title
+        # in the database itself ("house of dragan" -> House of the Dragon).
+        if not labels:
+            live_task = asyncio.ensure_future(_live_resolve(mv_rqst))
+            done, _pending = await asyncio.wait({live_task}, timeout=2.5)
+            if not done and not not_found_shown:
+                not_found_shown = await _show_not_found()
+            try:
+                live = await asyncio.wait_for(asyncio.shield(live_task), timeout=LIVE_SPELL_MAX_MS / 1000 + 4)
+            except Exception as e:
+                pf.logger.exception(e)
+                live = None
+            if live and live.autofix:
+                try:
+                    if await _show_autocorrected(client, msg, reply_msg, live):
+                        return
+                except Exception as e:
+                    pf.logger.exception(e)
+            if live and live.suggestions:
+                labels = [label for label, _search, _score in live.suggestions]
 
         # ── 2) Nothing close in the library: the external poster / TMDB lookup (helps to get the
         #       spelling right for a /request even for a movie that is not uploaded yet) ─────────
