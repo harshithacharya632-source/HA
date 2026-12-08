@@ -168,17 +168,16 @@ def _install(pf):
     # ------------------------------------------------------------------
     LIB = {"index": None, "ts": 0.0, "task": None, "forced": 0.0}
 
-    def _fetch_names(limit):
+    def _fetch_names_one(collection, limit):
         names = []
-        for collection in pf.file_cols:
-            try:
-                cur = collection.find({}, {"file_name": 1}).sort("_id", -1).limit(limit).max_time_ms(25000)
-                for doc in cur:
-                    n = doc.get("file_name")
-                    if n:
-                        names.append(n)
-            except Exception as e:
-                print(f"[smart-search] could not read file names from {getattr(collection, 'full_name', collection)}: {e}")
+        try:
+            cur = collection.find({}, {"file_name": 1}).sort("_id", -1).limit(limit).max_time_ms(25000)
+            for doc in cur:
+                n = doc.get("file_name")
+                if n:
+                    names.append(n)
+        except Exception as e:
+            print(f"[smart-search] could not read file names from {getattr(collection, 'full_name', collection)}: {e}")
         return names
 
     def _build(names):
@@ -190,7 +189,10 @@ def _install(pf):
 
     async def _load():
         loop = asyncio.get_running_loop()
-        names = await loop.run_in_executor(pf.DB_EXECUTOR, _fetch_names, LIB_LIMIT)
+        # all databases at the same time: after a restart the list used to take (databases x seconds)
+        parts = await asyncio.gather(*[loop.run_in_executor(pf.DB_EXECUTOR, _fetch_names_one, c, LIB_LIMIT)
+                                       for c in pf.file_cols])
+        names = [n for part in parts for n in part]
         index = await loop.run_in_executor(None, _build, names)
         LIB["index"] = index
         LIB["ts"] = datetime.now().timestamp()
@@ -498,17 +500,41 @@ def _install(pf):
         # milliseconds; only if it needs longer (title list still loading) "not found" is shown first,
         # so the user is never left waiting on "Searching...".
         local_task = asyncio.ensure_future(_resolve(mv_rqst))
+        # Title list still loading (the first minute after a restart): it can need 10-30 seconds, so the
+        # direct database lookup (about a second) runs AT THE SAME TIME and the first useful answer wins.
+        live_task = asyncio.ensure_future(_live_resolve(mv_rqst)) if LIB["index"] is None else None
         not_found_shown = False
         done, _pending = await asyncio.wait({local_task}, timeout=LOCAL_SPELL_WAIT)
         if not done:
             not_found_shown = await _show_not_found()
-        try:
-            res = await asyncio.wait_for(asyncio.shield(local_task), timeout=12)
-        except asyncio.TimeoutError:
-            res = None
-        except Exception as e:
-            pf.logger.exception(e)
-            res = None
+        res = None
+        if live_task is not None:
+            waiting = {local_task, live_task}
+            deadline = asyncio.get_running_loop().time() + 12
+            while waiting and res is None:
+                left = deadline - asyncio.get_running_loop().time()
+                if left <= 0:
+                    break
+                finished, waiting = await asyncio.wait(waiting, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+                if not finished:
+                    break
+                for t in finished:
+                    try:
+                        r = t.result()
+                    except Exception as e:
+                        pf.logger.exception(e)
+                        continue
+                    if r and (r.autofix or r.suggestions):
+                        res = r
+                        break
+        else:
+            try:
+                res = await asyncio.wait_for(asyncio.shield(local_task), timeout=12)
+            except asyncio.TimeoutError:
+                res = None
+            except Exception as e:
+                pf.logger.exception(e)
+                res = None
 
         try:
             lib = LIB["index"]
@@ -533,7 +559,8 @@ def _install(pf):
         # Nothing close in the title list: it only knows the newest files, so look for an OLDER title
         # in the database itself ("house of dragan" -> House of the Dragon).
         if not labels:
-            live_task = asyncio.ensure_future(_live_resolve(mv_rqst))
+            if live_task is None:
+                live_task = asyncio.ensure_future(_live_resolve(mv_rqst))
             done, _pending = await asyncio.wait({live_task}, timeout=2.5)
             if not done and not not_found_shown:
                 not_found_shown = await _show_not_found()
