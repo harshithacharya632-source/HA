@@ -227,16 +227,12 @@ def _install(pf):
         if idx is None:
             return None
         loop = asyncio.get_running_loop()
-        res = await loop.run_in_executor(None, idx.resolve, query)
-        now = datetime.now().timestamp()
-        if not res and now - LIB["ts"] >= 120 and now - LIB["forced"] >= 120:
-            # Nothing close in the list - a movie uploaded minutes ago may simply be missing from it.
-            # Reload once (at most every 2 minutes) and try again.
-            LIB["forced"] = now
-            fresh = await _library(force=True)
-            if fresh is not None and fresh is not idx:
-                res = await loop.run_in_executor(None, fresh.resolve, query)
-        return res
+        # Nothing close in the list is NOT answered by re-reading every file name of every database
+        # while the user waits (that took 15+ seconds with 3 databases and was the "no result ... and
+        # then, much later, the movie" delay). A title that is missing from the list - uploaded a
+        # minute ago, or older than the newest SPELL_LIBRARY_LIMIT files - is found by the direct
+        # lookup that follows (about a second); the list itself is renewed every hour.
+        return await loop.run_in_executor(None, idx.resolve, query)
 
     orig_display = pf.get_display_ranked_files
 
