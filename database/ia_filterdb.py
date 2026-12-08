@@ -242,6 +242,13 @@ _DENSE = {}
 DB_DOWN_SKIP_S = 45
 _DB_DOWN_UNTIL = {}
 
+# A caller that needs to know whether a search answer is COMPLETE puts an empty list in this
+# variable before searching (PARTIAL_HOLDER.set([])). When a database timed out, failed, or was
+# being skipped as "down", the search still answers from the others, but adds True to that list.
+# Nothing changes for callers that do not set it.
+import contextvars
+PARTIAL_HOLDER = contextvars.ContextVar("search_partial_holder", default=None)
+
 
 def added_ts(doc):
     """When a file was added to the bot, in seconds. A file's _id is a MongoDB ObjectId made at
@@ -448,6 +455,9 @@ async def _get_search_results_core(chat_id, query, file_type=None, max_results=1
                 _DB_DOWN_UNTIL.pop(id(c), None)
                 files_.extend(found)
                 total_ += count
+            holder = PARTIAL_HOLDER.get()
+            if holder is not None and (errors or len(cols) < len(file_cols)):
+                holder.append(True)            # some database is missing from this answer
             if errors and len(errors) == len(cols):
                 raise errors[0]
             if len(cols) > 1:
