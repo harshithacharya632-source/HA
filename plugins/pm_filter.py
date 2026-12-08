@@ -1048,11 +1048,19 @@ def _prune_cache(cache, ttl):
 # and overload the bot.
 _FULL_POOL_SEM = asyncio.Semaphore(3)
 
+# A full pool that is MISSING a database (it timed out, failed, or was being skipped as
+# "down") is only partly complete. It is kept only this many seconds instead of
+# SEASON_CACHE_TTL, so the next tap fetches it again and gets the real total.
+PARTIAL_POOL_TTL = 30
+from database.ia_filterdb import PARTIAL_HOLDER   # get_search_results() reports "a database was left out" here
+
 
 async def _load_season_files(chat_id, key, search):
     # "mkv", "720p", "x264"...: matches half the library, so only the newest
     # GENERIC_POOL_SIZE files are taken (no 50,000-file pool, no prefix filter).
     generic = is_generic_query(search)
+    skipped = []                         # get_search_results() adds to this if a database was left out
+    token = PARTIAL_HOLDER.set(skipped)
     try:
         async with _FULL_POOL_SEM:
             files, _, _ = await asyncio.wait_for(
@@ -1067,6 +1075,8 @@ async def _load_season_files(chat_id, key, search):
     except Exception as e:
         logger.exception(f"get_cached_season_files timed out/failed for '{search}': {e}")
         return []
+    finally:
+        PARTIAL_HOLDER.reset(token)
     if generic:
         files = order_hd_first(files)
     else:
@@ -1074,7 +1084,12 @@ async def _load_season_files(chat_id, key, search):
         # That is pure CPU; running it inline froze the WHOLE event loop (every
         # user's buttons) for seconds. Run it in a worker thread instead.
         files = await asyncio.to_thread(filter_and_rank, files, search)
-    SEASON_CACHE[key] = {"files": files, "ts": datetime.now().timestamp()}
+    ts = datetime.now().timestamp()
+    if skipped:
+        # a database was skipped -> this list (and its page total) is incomplete: keep it only briefly
+        logger.warning(f"full pool for '{search}' is PARTIAL (a database was skipped) - cached {PARTIAL_POOL_TTL}s only")
+        ts -= (SEASON_CACHE_TTL - PARTIAL_POOL_TTL)
+    SEASON_CACHE[key] = {"files": files, "ts": ts}
     _prune_cache(SEASON_CACHE, SEASON_CACHE_TTL)
     return files
 
@@ -1119,16 +1134,14 @@ DISPLAY_CACHE_TTL = 900     # 15 minutes
 DISPLAY_POOL_SIZE = 500     # fetch/rank cap for the main results list
 
 
-# PAGE-COUNT FIX: the quick pool above only looks at the newest 500 matches
-# in Mongo, THEN keeps the ones that start with the search text. So "1/63"
-# only meant "500 files = the cap", not the real total, and a search where
-# just ~55 of those 500 start with the text showed "1/7" although the
-# library has far more. The page list now uses the FULL pool (up to 50,000
-# files - the same list the Series/quality buttons use) whenever it is
-# ready, and waits for it up to this many seconds. If it is not ready in
-# time the quick 500-file list is shown instead (the old behaviour), so a
-# search never hangs. Set FULL_POOL_WAIT = 0 for the old speed-only
-# behaviour; raise it to get an accurate page count more often.
+# PAGE-COUNT FIX: the quick pool above only looks at the newest 500 matches per database,
+# THEN keeps the ones that start with the search text - so on its own it shows a too-small
+# total (e.g. "1/8" when the library really has 111 pages). The page list uses the FULL pool
+# (up to 50,000 files - the same list the Series/quality buttons use) whenever it is ready.
+# Page 1 waits for it only FULL_POOL_WAIT seconds (so a search stays fast); if it is not
+# ready, the quick list is shown and auto_filter() then puts the REAL total into the page
+# counter as soon as the full pool finishes (see refresh_page1_total below). NEXT / BACK
+# taps wait up to FULL_POOL_WAIT_NEXT seconds.
 FULL_POOL_WAIT = 0.7        # first page of a new search (was 2.0 - every search with results paid it)
 FULL_POOL_WAIT_NEXT = 6.0   # NEXT / BACK taps
 
@@ -1175,6 +1188,10 @@ async def get_display_ranked_files(chat_id, key, search, pool_size=DISPLAY_POOL_
     entry = DISPLAY_CACHE.get(key)
     if entry and (datetime.now().timestamp() - entry["ts"] < DISPLAY_CACHE_TTL):
         running = _SEASON_INFLIGHT.get(key)
+        if running is None and entry["files"] and not is_generic_query(search):
+            # the full pool expired (partial answers live only PARTIAL_POOL_TTL s) or its first
+            # fetch failed: fetch it again instead of falling back to the 500-file list
+            running = _season_task(chat_id, key, search)
         if running is not None and wait:
             # the full fetch is still running - give it a moment to finish
             await asyncio.wait({running}, timeout=wait)
@@ -1228,6 +1245,67 @@ async def get_ranked_page(chat_id, key, search, offset=0, max_results=8):
     files = all_files[offset:offset + max_results]
     next_offset = offset + max_results if (offset + max_results) < total else ""
     return files, next_offset, total
+
+
+# ===============================
+# PAGE 1 COUNTER: REAL TOTAL AFTER THE FIRST PAGE IS ALREADY ON SCREEN
+# ===============================
+def page_count(n, page_size=8):
+    return math.ceil(int(n) / page_size)
+
+
+async def refresh_page1_total(chat_id, key, search, shown_total, page_size=8, timeout=10):
+    """Page 1 was shown from the quick pool. Wait (up to `timeout` s) for the full pool and
+    return its real total if that gives a different NUMBER OF PAGES than the one shown,
+    else None (nothing to change)."""
+    if is_generic_query(search):
+        return None                      # the capped list IS the whole result
+    full = _fresh_full_pool(key)
+    if full is None:
+        task = _SEASON_INFLIGHT.get(key)
+        if task is None:
+            return None
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        except Exception:
+            return None
+        full = _fresh_full_pool(key)
+    if not full:
+        return None
+    if page_count(len(full), page_size) == page_count(shown_total, page_size):
+        return None
+    return len(full)
+
+
+def page1_nav_row(total, page_size, req, key, has_more):
+    """The bottom row of page 1: PAGE | 1/N | NEXT, or 'no more pages'."""
+    if has_more:
+        return [
+            InlineKeyboardButton("𝐏𝐀𝐆𝐄", callback_data="pages"),
+            InlineKeyboardButton(text=f"1/{page_count(total, page_size)}", callback_data="pages", style=enums.ButtonStyle.SUCCESS),
+            InlineKeyboardButton(text="𝐍𝐄𝐗𝐓 ➪", callback_data=f"next_{req}_{key}_{page_size}", style=enums.ButtonStyle.PRIMARY),
+        ]
+    return [InlineKeyboardButton(text="𝐍𝐎 𝐌𝐎𝐑𝐄 𝐏𝐀𝐆𝐄𝐒 𝐀𝐕𝐀𝐈𝐋𝐀𝐁𝐋𝐄", callback_data="pages")]
+
+
+def _row_sig(row):
+    out = []
+    for b in row:
+        d = b.callback_data
+        if isinstance(d, bytes):
+            d = d.decode(errors="ignore")
+        out.append((b.text, d))
+    return out
+
+
+async def page1_still_shown(client, chat_id, msg_id, old_row):
+    """True only if the message still shows page 1 with its bottom row exactly as it was
+    sent. If the user already tapped NEXT / Series / Language, their screen is left alone."""
+    try:
+        cur = await client.get_messages(chat_id, msg_id)
+        return _row_sig(cur.reply_markup.inline_keyboard[-1]) == _row_sig(old_row)
+    except Exception:
+        return False
 
 
 # ===============================
@@ -4350,14 +4428,7 @@ async def auto_filter(client, name, msg, reply_msg, ai_search, spoll=False, from
             ],
             build_quality_row("all", key, req)
         ]
-    if offset != "":
-        btn.append(
-            [InlineKeyboardButton("𝐏𝐀𝐆𝐄", callback_data="pages"), InlineKeyboardButton(text=f"1/{math.ceil(int(total_results)/page_size)}",callback_data="pages", style=enums.ButtonStyle.SUCCESS), InlineKeyboardButton(text="𝐍𝐄𝐗𝐓 ➪",callback_data=f"next_{req}_{key}_{offset}", style=enums.ButtonStyle.PRIMARY)]
-        )
-    else:
-        btn.append(
-            [InlineKeyboardButton(text="𝐍𝐎 𝐌𝐎𝐑𝐄 𝐏𝐀𝐆𝐄𝐒 𝐀𝐕𝐀𝐈𝐋𝐀𝐁𝐋𝐄",callback_data="pages")]
-        )
+    btn.append(page1_nav_row(total_results, page_size, req, key, offset != ""))
     requester_is_premium = PREMIUM_AND_REFERAL_MODE and bool(message.from_user) and await is_premium_user(message.from_user.id)
     premium_badge = "👑 <u>ᴘʀᴇᴍɪᴜᴍ ᴜsᴇʀ ʀᴇǫᴜᴇsᴛ</u> 👑\n" if requester_is_premium else ""
     cur_time = datetime.now(pytz.timezone('Asia/Kolkata')).time()
@@ -4383,6 +4454,31 @@ async def auto_filter(client, name, msg, reply_msg, ai_search, spoll=False, from
 
     fuk = await reply_msg.edit_text(text=cap, reply_markup=InlineKeyboardMarkup(btn), disable_web_page_preview=True)
     track_request(client, message, fuk)     # user deletes their search -> their tag becomes "Goflix Private"
+
+    # PAGE-COUNT FIX: page 1 is shown at once from the quick pool, so its "1/N" can be too
+    # small. When the full pool is ready, the REAL total is put into the counter - page 1
+    # itself never waits for it. If the user already tapped NEXT / Series / Language, their
+    # screen is not touched. The IMDb/poster upgrade below waits for this to finish first,
+    # so the upgraded message already carries the real total.
+    counter_done = asyncio.Event()
+
+    async def _fix_page1_counter():
+        try:
+            real_total = await refresh_page1_total(message.chat.id, key, search, total_results, page_size)
+            if real_total is None:
+                return
+            old_row = btn[-1]
+            btn[-1] = page1_nav_row(real_total, page_size, req, key, real_total > page_size)
+            if await page1_still_shown(client, message.chat.id, fuk.id, old_row):
+                await fuk.edit_reply_markup(InlineKeyboardMarkup(btn))
+        except MessageNotModified:
+            pass
+        except Exception as e:
+            logger.exception(e)
+        finally:
+            counter_done.set()
+
+    asyncio.create_task(_fix_page1_counter())
 
     async def _auto_delete(sent_msg):
         try:
@@ -4413,6 +4509,11 @@ async def auto_filter(client, name, msg, reply_msg, ai_search, spoll=False, from
         if not imdb:
             await _auto_delete(fuk)
             return
+
+        try:                                  # let the page-count fix finish first (see above)
+            await asyncio.wait_for(counter_done.wait(), timeout=12)
+        except Exception:
+            pass
 
         upgraded_cap = premium_badge + TEMPLATE.format(
             qurey=search,
