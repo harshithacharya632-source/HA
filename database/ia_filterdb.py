@@ -338,7 +338,7 @@ def _text_term_sets(query):
     return sets
 
 
-async def get_search_results(chat_id, query, file_type=None, max_results=10, offset=0, filter=False, need_count=True, projection=None, article_fallback=True):
+async def _get_search_results_core(chat_id, query, file_type=None, max_results=10, offset=0, filter=False, need_count=True, projection=None, article_fallback=True):
     """For given query return (results, next_offset, total_results).
 
     HOW IT IS FAST: MongoDB can NOT use the text index together with the old
@@ -482,6 +482,80 @@ async def get_search_results(chat_id, query, file_type=None, max_results=10, off
 
     next_offset = "" if (offset + max_results) >= total_results else (offset + max_results)
     return files, next_offset, total_results
+
+
+# ---------------------------------------------------------------------------------------------
+#  A LANGUAGE WORD IN THE SEARCH  ("sceen malayalam")
+# ---------------------------------------------------------------------------------------------
+# The Language button decides a file's language from its name tags (Mal, Malayalam) AND from its
+# caption. A typed "sceen malayalam" only looked for the word "malayalam" inside the FILE NAME,
+# after "sceen" - so a file called "Sceen 2024 Mal 1080p", or one that has the language only in its
+# caption, was never found (2 files here, 40 through the Language button). Now the title words are
+# searched too and the language is checked the same way the button does it. Both lists are joined, so
+# nothing the plain search found is lost ("English Vinglish" still finds the film named that).
+# Only the big result lists (the ones the bot pages through) are widened, never the 1-file probes.
+LANGUAGE_AWARE_SEARCH = True
+LANG_SEARCH_MIN_POOL = 100
+_LANG_ALIASES = {
+    "hindi": {"hindi", "hin"}, "english": {"english", "eng"}, "tamil": {"tamil", "tam"},
+    "telugu": {"telugu", "tel"}, "kannada": {"kannada", "kan"}, "malayalam": {"malayalam", "mal"},
+    "chinese": {"chinese", "chi", "mandarin", "cantonese"}, "japanese": {"japanese", "jap", "jpn"},
+    "gujarati": {"gujarati", "guj"}, "marathi": {"marathi", "mar"}, "bengali": {"bengali", "ben", "bangla"},
+    "bangla": {"bengali", "ben", "bangla"}, "urdu": {"urdu", "urd"}, "tulu": {"tulu", "tul"},
+}
+_LANG_SPLIT_RE = re.compile(r'[^a-z0-9]+')
+_SUBTITLE_BLOCK_RE = re.compile(r'(?is)\b(?:subtitles?|subs?)\b.*?(?=\n\s*\n|\Z)')
+
+
+def _split_language_words(query):
+    """'sceen malayalam' -> (['malayalam'], 'sceen'). No language word, or nothing but language
+    words -> ([], query)."""
+    words = query.split()
+    langs = [w.lower() for w in words if w.lower() in _LANG_ALIASES]
+    rest = [w for w in words if w.lower() not in _LANG_ALIASES]
+    if not langs or not rest:
+        return [], query
+    return list(dict.fromkeys(langs)), " ".join(rest)
+
+
+def _has_language(doc, aliases):
+    """Same rule as the Language button: a tag in the file name (full word or short code), or the
+    full language word in the caption (its subtitle block left out)."""
+    if set(_LANG_SPLIT_RE.split((doc.get("file_name") or "").lower())) & aliases:
+        return True
+    caption = doc.get("caption") or ""
+    if caption:
+        full = {a for a in aliases if len(a) >= 4}
+        return bool(set(_LANG_SPLIT_RE.split(_SUBTITLE_BLOCK_RE.sub("", caption).lower())) & full)
+    return False
+
+
+async def get_search_results(chat_id, query, file_type=None, max_results=10, offset=0, filter=False, need_count=True, projection=None, article_fallback=True):
+    """See _get_search_results_core. Adds the language-word handling described above."""
+    q = (query or "").strip()
+    langs, title = ([], q)
+    if LANGUAGE_AWARE_SEARCH and q and offset == 0 and max_results >= LANG_SEARCH_MIN_POOL:
+        langs, title = _split_language_words(q)
+    if not langs:
+        return await _get_search_results_core(chat_id, query, file_type, max_results, offset, filter,
+                                              need_count, projection, article_fallback)
+    plain, by_title = await asyncio.gather(
+        _get_search_results_core(chat_id, query, file_type, max_results, 0, filter, need_count, projection, article_fallback),
+        _get_search_results_core(chat_id, title, file_type, max_results, 0, filter, False, projection, False),
+        return_exceptions=True)
+    if isinstance(plain, BaseException) and isinstance(by_title, BaseException):
+        raise plain
+    files = [] if isinstance(plain, BaseException) else list(plain[0])
+    if not isinstance(by_title, BaseException):
+        wanted = [_LANG_ALIASES[l] for l in langs]
+        seen = {f.get("_id") for f in files}
+        extra = [f for f in by_title[0]
+                 if f.get("_id") not in seen and all(_has_language(f, a) for a in wanted)]
+        if extra:
+            files.extend(extra)
+            files.sort(key=added_ts, reverse=True)
+    total = len(files)
+    return files, ("" if max_results >= total else max_results), total
 
 
 async def get_bad_files(query, file_type=None, use_filter=False):
