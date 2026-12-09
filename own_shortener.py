@@ -8,9 +8,12 @@ outside shortener link. The user then goes through:
 
     PAGE 1  captcha (built in, no outside service, no keys)
     PAGE 2  empty ad slots + "Contact Goflix Admin" + wait OWN_SHORT_WAIT_P2 seconds  -> Continue
-    PAGE 3  small game + empty ad columns + wait OWN_SHORT_WAIT_P3 seconds           -> Continue
-    END     "Verification complete" -> redirect to the Goflix bot on Telegram
-            (the bot's own verify-<id>-<token> check then does the real verification)
+            (when the timer ends an arrow tells the user to scroll down to the Continue button)
+    PAGE 3  VIDEO (or photo) on top + small game + empty ad columns + wait OWN_SHORT_WAIT_P3 s -> Continue
+    END     "Thank you for choosing Goflix ... verification completed successfully" -> redirect to
+            the Goflix bot on Telegram (works in a Telegram Mini App, the Telegram in-app browser
+            and Chrome / other browsers). The bot's own verify-<id>-<token> check then does the
+            real verification.
 
 The waits are checked on the SERVER (signed tickets), so editing the page or its timer
 in the browser does not skip them.
@@ -33,20 +36,22 @@ How to add YOUR ads
 -------------------
 EASIEST - from the bot (admin, private chat), no redeploy:  /ads  shows every slot, and
     /ads_p21 /ads_p22 /ads_p31 /ads_p32 /ads_p33  fill one (send a photo + link, or image link + link,
-    or raw ad code), /ads_clear p21 empties one. See plugins/own_ads_cmd.py. An ad saved this way wins
+    or raw ad code), /ads_clear p21 empties one.
+    /ads_p30 is the PAGE 3 TOP slot: send a VIDEO with the caption /ads_p30 https://link (plays on the
+    page) and/or a PHOTO the same way (shown when there is no video, or when the video cannot play). See plugins/own_ads_cmd.py. An ad saved this way wins
     over the env vars / ADS below.
 
 Or paste your ad code (the <script> / <ins> / <iframe> / <a><img> code your ad network gives
 you) between the triple quotes of a slot in ADS below, or set it as an environment
-variable on Koyeb:  OWN_AD_P2_TOP, OWN_AD_P2_BOTTOM, OWN_AD_P3_LEFT, OWN_AD_P3_RIGHT,
+variable on Koyeb:  OWN_AD_P2_TOP, OWN_AD_P2_BOTTOM, OWN_AD_P3_LEFT, OWN_AD_P3_TOP, OWN_AD_P3_RIGHT,
 OWN_AD_P3_BOTTOM, and OWN_AD_HEAD (a script that must be in the page <head>).
 A slot that is left empty shows an "Advertise here - contact Goflix Admin" box that
 tells advertisers how to get their ad on the page.
 
 Other environment variables (all optional)
 ------------------------------------------
-OWN_SHORT_WAIT_P2   seconds to wait on page 2          (default 20)
-OWN_SHORT_WAIT_P3   seconds to wait on page 3          (default 20)
+OWN_SHORT_WAIT_P2   seconds to wait on page 2          (default 35)
+OWN_SHORT_WAIT_P3   seconds to wait on page 3          (default 50)
 OWN_ADMIN_URL       where "Contact Goflix Admin" goes  (default https://t.me/Goflix_AdminBot)
 OWN_SHORTENER_BASE  public base URL of this server     (default info.URL)
 OWN_LINK_TTL_HOURS  how long a link works              (default 24)
@@ -65,6 +70,7 @@ import json
 import logging
 import os
 import random
+import re
 import time
 from datetime import datetime
 
@@ -84,6 +90,8 @@ ADS = {
     # PAGE 2 - one banner above the timer, one below it:
     "p2_top": """""",
     "p2_bottom": """""",
+    # PAGE 3 - top of the page: a video you send with /ads_p30 (or a photo / banner code here):
+    "p3_top": """""",
     # PAGE 3 - two columns left/right of the game (on a phone they stack above/below it):
     "p3_left": """""",
     "p3_right": """""",
@@ -92,7 +100,8 @@ ADS = {
 }
 
 
-AD_SLOTS = ("head", "p2_top", "p2_bottom", "p3_left", "p3_right", "p3_bottom")
+AD_SLOTS = ("head", "p2_top", "p2_bottom", "p3_top", "p3_left", "p3_right", "p3_bottom")
+VIDEO_SLOTS = ("p3_top",)   # slots that can also play a video sent with the bot (see section 8)
 _DB_ADS = {}  # slot -> HTML saved by the /ads_p21 ... /ads_p33 bot commands (filled by refresh_ads)
 
 
@@ -112,8 +121,8 @@ def _env_int(name, default):
         return default
 
 
-WAIT_P2 = _env_int("OWN_SHORT_WAIT_P2", 20)            # seconds on page 2
-WAIT_P3 = _env_int("OWN_SHORT_WAIT_P3", 20)            # seconds on page 3
+WAIT_P2 = _env_int("OWN_SHORT_WAIT_P2", 35)            # seconds on page 2  (was 20, +15)
+WAIT_P3 = _env_int("OWN_SHORT_WAIT_P3", 50)            # seconds on page 3  (was 20, +30)
 LINK_TTL = _env_int("OWN_LINK_TTL_HOURS", 24) * 3600
 TICKET_MAX_AGE = WAIT_P3 + WAIT_P2 + 3 * 3600          # a ticket stays valid this long
 CAPTCHA_MAX_AGE = 15 * 60
@@ -240,11 +249,11 @@ def _new_captcha(thash):
 def _cap_svg(code, seed):
     rnd = random.Random(seed)
     w, h = 230, 80
-    colors = ["#7c5cff", "#12d6ff", "#ff6bd6", "#ffb340", "#2be08a", "#ffffff"]
+    colors = ["#ff5a5f", "#ff9a9e", "#ffb340", "#ffd6d6", "#ff7a45", "#ffffff"]
     out = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">',
         '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
-        '<stop offset="0" stop-color="#121a3d"/><stop offset="1" stop-color="#1d2655"/></linearGradient></defs>',
+        '<stop offset="0" stop-color="#2a0b11"/><stop offset="1" stop-color="#43121c"/></linearGradient></defs>',
         f'<rect width="{w}" height="{h}" rx="14" fill="url(#g)"/>',
     ]
     for _ in range(5):
@@ -278,20 +287,20 @@ def _prune_used():
 # 5) PAGE DESIGN
 # ============================================================================
 _CSS = r"""
-:root{--bg1:#080c1c;--bg2:#141a3b;--glass:rgba(255,255,255,.058);--line:rgba(255,255,255,.12);--txt:#eef1ff;--mut:#9ba7d9;--a:#7c5cff;--b:#12d6ff;--ok:#2be08a;--warn:#ffb340}
+:root{--bg1:#0c0507;--bg2:#1c0a0e;--glass:rgba(255,255,255,.058);--line:rgba(255,255,255,.12);--txt:#fff4f4;--mut:#cfaeb2;--a:#e50914;--b:#ff4d4d;--ok:#2be08a;--warn:#ffb340}
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
-body{min-height:100vh;font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;color:var(--txt);
-background:radial-gradient(900px 520px at 12% -8%,rgba(124,92,255,.32),transparent 60%),radial-gradient(800px 480px at 100% 0,rgba(18,214,255,.17),transparent 55%),linear-gradient(165deg,var(--bg1),var(--bg2));
-display:flex;flex-direction:column;align-items:center;padding:18px 14px 26px;position:relative;overflow-x:hidden}
+body{min-height:100vh;min-height:100dvh;font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;color:var(--txt);
+background:radial-gradient(900px 520px at 12% -8%,rgba(229,9,20,.32),transparent 60%),radial-gradient(800px 480px at 100% 0,rgba(255,77,77,.17),transparent 55%),linear-gradient(165deg,var(--bg1),var(--bg2));
+display:flex;flex-direction:column;align-items:center;padding:max(18px,env(safe-area-inset-top)) 14px max(26px,env(safe-area-inset-bottom));position:relative;overflow-x:hidden}
 .orb{position:fixed;z-index:0;border-radius:50%;filter:blur(80px);opacity:.28;pointer-events:none;animation:drift 16s ease-in-out infinite alternate}
-.o1{width:320px;height:320px;background:#7c5cff;left:-90px;top:30%}
-.o2{width:280px;height:280px;background:#12d6ff;right:-80px;bottom:6%;animation-delay:-6s}
+.o1{width:320px;height:320px;background:#e50914;left:-90px;top:30%}
+.o2{width:280px;height:280px;background:#ff4d4d;right:-80px;bottom:6%;animation-delay:-6s}
 @keyframes drift{to{transform:translate(40px,-50px) scale(1.12)}}
 .wrap{position:relative;z-index:1;width:100%;max-width:560px;display:flex;flex-direction:column;align-items:center;gap:16px}
 .wrap.wide{max-width:1060px}
 .brand{display:flex;align-items:center;gap:11px;margin-top:2px}
-.logo{width:44px;height:44px;border-radius:14px;background:linear-gradient(135deg,var(--a),var(--b));display:grid;place-items:center;box-shadow:0 10px 30px rgba(124,92,255,.5)}
-.brand b{font-size:27px;letter-spacing:.16em;font-weight:900;background:linear-gradient(90deg,#fff,#b7c3ff);-webkit-background-clip:text;background-clip:text;color:transparent}
+.logo{width:44px;height:44px;border-radius:14px;background:linear-gradient(135deg,var(--a),var(--b));display:grid;place-items:center;box-shadow:0 10px 30px rgba(229,9,20,.5)}
+.brand b{font-size:27px;letter-spacing:.16em;font-weight:900;background:linear-gradient(90deg,#ff6b6b,#e50914);-webkit-background-clip:text;background-clip:text;color:transparent}
 .steps{display:flex;list-style:none;width:100%;max-width:440px}
 .steps li{flex:1;text-align:center;position:relative;font-size:12px;color:var(--mut);font-weight:600}
 .steps li i{display:grid;place-items:center;width:30px;height:30px;margin:0 auto 6px;border-radius:50%;font-style:normal;font-size:13px;font-weight:800;background:rgba(255,255,255,.07);border:1px solid var(--line);position:relative;z-index:1}
@@ -299,14 +308,14 @@ display:flex;flex-direction:column;align-items:center;padding:18px 14px 26px;pos
 .steps li:first-child::before{display:none}
 .steps li.done i{background:var(--ok);border-color:var(--ok);color:#06231a}
 .steps li.done::before,.steps li.on::before{background:linear-gradient(90deg,var(--ok),var(--a))}
-.steps li.on i{background:linear-gradient(135deg,var(--a),var(--b));border-color:transparent;color:#fff;box-shadow:0 0 0 5px rgba(124,92,255,.22)}
+.steps li.on i{background:linear-gradient(135deg,var(--a),var(--b));border-color:transparent;color:#fff;box-shadow:0 0 0 5px rgba(229,9,20,.22)}
 .steps li.on{color:var(--txt)}
 .card{width:100%;background:var(--glass);border:1px solid var(--line);border-radius:24px;padding:24px 20px;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);box-shadow:0 24px 70px rgba(0,0,0,.45);text-align:center;display:flex;flex-direction:column;align-items:center;gap:15px}
 h1{font-size:clamp(21px,5vw,28px);font-weight:850;line-height:1.2}
 .sub{color:var(--mut);font-size:14.5px;line-height:1.5;max-width:460px}
 .sub b{color:#fff}
-.tag{display:inline-block;font-size:11px;font-weight:800;letter-spacing:.14em;color:var(--b);background:rgba(18,214,255,.1);border:1px solid rgba(18,214,255,.3);padding:5px 12px;border-radius:99px}
-.btn{width:100%;max-width:360px;border:0;border-radius:15px;padding:15px 18px;font-size:16px;font-weight:800;color:#fff;cursor:pointer;background:linear-gradient(120deg,var(--a),#5a7bff 55%,var(--b));box-shadow:0 12px 32px rgba(92,110,255,.45);transition:transform .15s,filter .15s,opacity .15s}
+.tag{display:inline-block;font-size:11px;font-weight:800;letter-spacing:.14em;color:var(--b);background:rgba(255,77,77,.1);border:1px solid rgba(255,77,77,.3);padding:5px 12px;border-radius:99px}
+.btn{width:100%;max-width:360px;border:0;border-radius:15px;padding:15px 18px;font-size:16px;font-weight:800;color:#fff;cursor:pointer;background:linear-gradient(120deg,#e50914,#c9070f 55%,#ff3b47);box-shadow:0 12px 32px rgba(229,9,20,.45);transition:transform .15s,filter .15s,opacity .15s}
 .btn:hover:not(:disabled){transform:translateY(-1px);filter:brightness(1.08)}
 .btn:active:not(:disabled){transform:scale(.98)}
 .btn:disabled{opacity:.5;cursor:not-allowed;box-shadow:none;filter:grayscale(.35)}
@@ -315,18 +324,18 @@ h1{font-size:clamp(21px,5vw,28px);font-weight:850;line-height:1.2}
 .msg{min-height:20px;font-size:13.5px;font-weight:600;color:var(--warn)}
 .msg.ok{color:var(--ok)}
 .cap{display:flex;align-items:center;gap:10px}
-.cap img{border-radius:14px;border:1px solid var(--line);max-width:100%;height:auto;background:#101733}
+.cap img{border-radius:14px;border:1px solid var(--line);max-width:100%;height:auto;background:#1b0a0e}
 .icon{width:46px;height:46px;border-radius:13px;border:1px solid var(--line);background:rgba(255,255,255,.07);color:#fff;font-size:21px;cursor:pointer}
 .icon:active{transform:rotate(180deg)}
 input.code{width:100%;max-width:360px;text-align:center;font-size:24px;letter-spacing:.42em;text-transform:uppercase;font-weight:800;padding:13px 10px 13px 18px;border-radius:15px;border:1px solid var(--line);background:rgba(0,0,0,.28);color:#fff;outline:none}
-input.code:focus{border-color:var(--a);box-shadow:0 0 0 4px rgba(124,92,255,.25)}
-input.code::placeholder{letter-spacing:.05em;font-size:15px;font-weight:600;color:#6f7bb0}
+input.code:focus{border-color:var(--a);box-shadow:0 0 0 4px rgba(229,9,20,.25)}
+input.code::placeholder{letter-spacing:.05em;font-size:15px;font-weight:600;color:#93757a}
 .ring{position:relative;width:132px;height:132px}
 .ring svg{transform:rotate(-90deg);width:132px;height:132px}
 .ring .bg{stroke:rgba(255,255,255,.1)}
 .ring .fg{stroke:url(#rg);transition:stroke-dashoffset .3s linear}
 .ring span{position:absolute;inset:0;display:grid;place-items:center;font-size:38px;font-weight:900}
-.contact{width:100%;border:1px solid rgba(124,92,255,.4);background:linear-gradient(135deg,rgba(124,92,255,.16),rgba(18,214,255,.08));border-radius:18px;padding:15px 14px;font-size:14px;color:#dbe1ff;line-height:1.5}
+.contact{width:100%;border:1px solid rgba(229,9,20,.4);background:linear-gradient(135deg,rgba(229,9,20,.16),rgba(255,77,77,.08));border-radius:18px;padding:15px 14px;font-size:14px;color:#ffe1e3;line-height:1.5}
 .contact b{color:#fff}
 .ad{width:100%;display:flex;justify-content:center;align-items:center;overflow:hidden;border-radius:16px}
 .ad.banner{min-height:100px}.ad.rect{min-height:250px}.ad.tall{min-height:360px}
@@ -341,7 +350,7 @@ input.code::placeholder{letter-spacing:.05em;font-size:15px;font-weight:600;colo
 .g-top{display:flex;justify-content:space-between;width:100%;max-width:340px;font-size:13px;color:var(--mut)}
 .g-top b{color:#fff;font-size:16px}
 .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;width:100%;max-width:340px;touch-action:manipulation}
-.hole{aspect-ratio:1;border:1px solid var(--line);border-radius:20px;cursor:pointer;position:relative;display:grid;place-items:center;background:linear-gradient(145deg,#1b2455,#0e1432);box-shadow:inset 0 -8px 14px rgba(0,0,0,.35),0 4px 14px rgba(0,0,0,.35);transition:background .12s}
+.hole{aspect-ratio:1;border:1px solid var(--line);border-radius:20px;cursor:pointer;position:relative;display:grid;place-items:center;background:linear-gradient(145deg,#3a1016,#1c0709);box-shadow:inset 0 -8px 14px rgba(0,0,0,.35),0 4px 14px rgba(0,0,0,.35);transition:background .12s}
 .pop{font-size:clamp(30px,9vw,46px);line-height:1;opacity:0;transform:scale(.3) translateY(14px);transition:opacity .08s,transform .12s;pointer-events:none}
 .hole.up .pop{opacity:1;transform:scale(1) translateY(0)}
 .hole.hit{background:linear-gradient(145deg,#0b4a2e,#1f9d63)}
@@ -349,14 +358,39 @@ input.code::placeholder{letter-spacing:.05em;font-size:15px;font-weight:600;colo
 .bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--a),var(--b));border-radius:99px;transition:width 1s linear}
 .clock{font-variant-numeric:tabular-nums;font-size:clamp(30px,8vw,44px);font-weight:900;letter-spacing:.04em}
 .fin{display:flex;flex-direction:column;align-items:center;gap:12px;padding:10px 0}
-.fin .tick{width:84px;height:84px;border-radius:50%;display:grid;place-items:center;font-size:44px;background:linear-gradient(135deg,var(--ok),#12d6ff);color:#04241a;animation:pulse 1.4s ease-out infinite}
+.fin .tick{width:84px;height:84px;border-radius:50%;display:grid;place-items:center;font-size:44px;background:linear-gradient(135deg,var(--ok),#8af5bf);color:#04241a;animation:pulse 1.4s ease-out infinite}
 @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(43,224,138,.55)}100%{box-shadow:0 0 0 26px rgba(43,224,138,0)}}
 .hidden{display:none!important}
-.foot{position:relative;z-index:1;margin-top:20px;font-size:12px;color:#7d89bd;text-align:center;line-height:1.7}
-.foot b{color:#aab5e8}
+.foot{position:relative;z-index:1;margin-top:20px;font-size:12px;color:#94767b;text-align:center;line-height:1.7}
+.foot b{color:#dcb6bb}
+.hint{display:none;flex-direction:column;align-items:center;gap:1px;width:100%;max-width:380px;padding:10px 16px;border-radius:16px;border:1px solid rgba(229,9,20,.6);background:rgba(229,9,20,.14);color:#fff;font-size:14.5px;font-weight:800;cursor:pointer;animation:glow 1.6s ease-in-out infinite}
+.hint.show{display:flex}
+.hint .arr{font-size:26px;line-height:1;animation:bob .9s ease-in-out infinite}
+@keyframes bob{0%,100%{transform:translateY(-4px)}50%{transform:translateY(7px)}}
+@keyframes glow{0%,100%{box-shadow:0 0 0 0 rgba(229,9,20,.5)}50%{box-shadow:0 0 0 10px rgba(229,9,20,0)}}
+.btn.ready{animation:readyp 1.4s ease-out infinite}
+@keyframes readyp{0%{box-shadow:0 0 0 0 rgba(229,9,20,.65)}100%{box-shadow:0 0 0 18px rgba(229,9,20,0)}}
+.vbox{width:100%;max-width:640px;margin:0 auto}
+.vwrap{display:flex;flex-direction:column;align-items:center;gap:10px}
+.vwrap video{width:100%;max-height:62vh;border-radius:16px;background:#000;display:block;border:1px solid var(--line)}
 """
 
 _LOGO = ('<svg width="24" height="24" viewBox="0 0 24 24" fill="#fff"><path d="M8 5.2v13.6a1 1 0 0 0 1.5.86l11-6.8a1 1 0 0 0 0-1.72l-11-6.8A1 1 0 0 0 8 5.2z"/></svg>')
+
+
+_JS_COMMON = r"""
+window.gfTg=function(){try{var t=window.Telegram&&window.Telegram.WebApp;if(t&&(t.initData||(t.platform&&t.platform!=='unknown')))return t}catch(e){}return null};
+window.gfOpenBot=function(dest){
+ dest=String(dest).replace(/^https?:\/\/telegram\.me\//i,'https://t.me/');
+ var t=window.gfTg();
+ if(t&&t.openTelegramLink){try{t.openTelegramLink(dest);setTimeout(function(){try{t.close()}catch(e){}},700);return}catch(e){}}
+ location.href=dest;
+};
+window.addEventListener('load',function(){var t=window.gfTg();if(t){try{t.ready();t.expand();if(t.setHeaderColor)t.setHeaderColor('#0c0507');if(t.setBackgroundColor)t.setBackgroundColor('#0c0507')}catch(e){}}});
+"""
+
+_HINT = ('<div class="hint" id="hint" role="button" tabindex="0"><span class="arr">&#11015;</span>'
+         '<span>Time is up! Scroll down &amp; tap <b>Continue</b></span><span class="arr">&#11015;</span></div>')
 
 
 def _steps(active):
@@ -396,7 +430,8 @@ def _page(title, stage, inner, script="", wide=False):
     return (
         '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
-        '<meta name="robots" content="noindex,nofollow"><meta name="theme-color" content="#080c1c">'
+        '<meta name="robots" content="noindex,nofollow"><meta name="theme-color" content="#0c0507">'
+        '<script async src="https://telegram.org/js/telegram-web-app.js"></script>'
         f'<title>{html.escape(title)} - {BRAND}</title><style>{_CSS}</style>{head_ad}</head><body>'
         '<div class="orb o1"></div><div class="orb o2"></div>'
         f'<div class="wrap{" wide" if wide else ""}">'
@@ -405,7 +440,7 @@ def _page(title, stage, inner, script="", wide=False):
         f'<div class="card">{inner}</div></div>'
         f'<div class="foot">&copy; {datetime.now().year} <b>{BRAND}</b>. All rights reserved.<br>'
         'Free movies &amp; series on Telegram</div>'
-        f'<script>{script}</script></body></html>'
+        f'<script>{_JS_COMMON}{script}</script></body></html>'
     )
 
 
@@ -467,14 +502,15 @@ def _render_p1(token):
 _JS_P2 = r"""
 (function(){
 var K=%%K%%,S=%%S%%,TOTAL=%%TOTAL%%,end=Date.now()+%%LEFT%%*1000;
-var btn=document.getElementById('next'),secs=document.getElementById('secs'),secs2=document.getElementById('secs2'),ring=document.getElementById('fg'),msg=document.getElementById('msg'),iv=0;
+var btn=document.getElementById('next'),secs=document.getElementById('secs'),secs2=document.getElementById('secs2'),ring=document.getElementById('fg'),msg=document.getElementById('msg'),hint=document.getElementById('hint'),iv=0;
 var C=2*Math.PI*56;ring.style.strokeDasharray=C;
 function tick(){
  var left=Math.max(0,Math.ceil((end-Date.now())/1000));
  secs.textContent=left;secs2.textContent=left;ring.style.strokeDashoffset=C*(TOTAL>0?Math.min(1,left/TOTAL):0);
- if(left<=0){clearInterval(iv);iv=0;btn.disabled=false;btn.innerHTML='Continue &#10140;';}else{btn.disabled=true;btn.textContent='Please wait '+left+'s';}
+ if(left<=0){clearInterval(iv);iv=0;btn.disabled=false;btn.innerHTML='Continue &#10140;';btn.classList.add('ready');hint.classList.add('show');}else{btn.disabled=true;btn.classList.remove('ready');hint.classList.remove('show');btn.textContent='Please wait '+left+'s';}
 }
 function run(){if(!iv)iv=setInterval(tick,250);tick();}
+hint.onclick=function(){try{btn.scrollIntoView({behavior:'smooth',block:'center'})}catch(e){btn.scrollIntoView()}};
 run();
 btn.onclick=function(){
  btn.disabled=true;msg.className='msg';msg.textContent='';
@@ -497,10 +533,11 @@ def _render_p2(token, ticket, elapsed):
         f'<p class="sub">Your link unlocks in <b id="secs">{left}</b> seconds. Please stay on this page.</p>'
         f'{_slot("p2_top", "banner")}'
         '<div class="ring"><svg viewBox="0 0 132 132"><defs><linearGradient id="rg" x1="0" y1="0" x2="1" y2="1">'
-        '<stop offset="0" stop-color="#7c5cff"/><stop offset="1" stop-color="#12d6ff"/></linearGradient></defs>'
+        '<stop offset="0" stop-color="#e50914"/><stop offset="1" stop-color="#ff4d4d"/></linearGradient></defs>'
         '<circle class="bg" cx="66" cy="66" r="56" fill="none" stroke-width="10"/>'
         '<circle class="fg" id="fg" cx="66" cy="66" r="56" fill="none" stroke-width="10" stroke-linecap="round"/></svg>'
         f'<span id="secs2">{left}</span></div>'
+        f'{_HINT}'
         '<div class="contact"><b>Need help, or want to advertise on Goflix?</b><br>'
         f'Contact the Goflix Admin on Telegram ({html.escape(_admin_handle())}).<br>'
         f'<a class="mini" href="{html.escape(ADMIN_URL, quote=True)}" target="_blank" rel="noopener">Contact Goflix Admin</a></div>'
@@ -517,15 +554,22 @@ def _render_p2(token, ticket, elapsed):
 _JS_P3 = r"""
 (function(){
 var K=%%K%%,S=%%S%%,TOTAL=%%TOTAL%%,end=Date.now()+%%LEFT%%*1000;
-var btn=document.getElementById('next'),clock=document.getElementById('clock'),bar=document.getElementById('bar'),msg=document.getElementById('msg'),iv=0;
+var btn=document.getElementById('next'),clock=document.getElementById('clock'),bar=document.getElementById('bar'),msg=document.getElementById('msg'),hint=document.getElementById('hint'),iv=0;
+/* ---- top video: autoplay (muted) and fall back to the photo / banner if it cannot play ---- */
+var vid=document.getElementById('vid');
+if(vid){var fb=document.getElementById('vfb');
+ var bad=function(){var w=vid.parentNode;if(w)w.classList.add('hidden');if(fb)fb.classList.remove('hidden')};
+ vid.addEventListener('error',bad);
+ try{var pp=vid.play();if(pp&&pp.catch)pp.catch(function(){})}catch(e){}}
 function two(n){return n<10?'0'+n:''+n}
 function tick(){
  var left=Math.max(0,Math.ceil((end-Date.now())/1000));
  clock.textContent=two(Math.floor(left/60))+':'+two(left%60);
  bar.style.width=(TOTAL>0?Math.max(0,Math.min(100,100-left*100/TOTAL)):100)+'%';
- if(left<=0){clearInterval(iv);iv=0;btn.disabled=false;btn.innerHTML='Continue to Goflix Bot &#10140;';}else{btn.disabled=true;btn.textContent='Please wait '+two(Math.floor(left/60))+':'+two(left%60);}
+ if(left<=0){clearInterval(iv);iv=0;btn.disabled=false;btn.innerHTML='Continue to Goflix Bot &#10140;';btn.classList.add('ready');hint.classList.add('show');}else{btn.disabled=true;btn.classList.remove('ready');hint.classList.remove('show');btn.textContent='Please wait '+two(Math.floor(left/60))+':'+two(left%60);}
 }
 function run(){if(!iv)iv=setInterval(tick,500);tick();}
+hint.onclick=function(){try{btn.scrollIntoView({behavior:'smooth',block:'center'})}catch(e){btn.scrollIntoView()}};
 run();
 btn.onclick=function(){
  btn.disabled=true;msg.textContent='';
@@ -533,9 +577,11 @@ btn.onclick=function(){
  .then(function(r){return r.json()}).then(function(d){
   if(d.ok&&d.dest){
    document.getElementById('main').classList.add('hidden');document.getElementById('done').classList.remove('hidden');
-   document.getElementById('open').href=d.dest;
+   if(vid){try{vid.pause()}catch(e){}}
+   var o=document.getElementById('open');o.href=d.dest;o.onclick=function(e){e.preventDefault();gfOpenBot(d.dest)};
    var st=document.querySelectorAll('.steps li');for(var i=0;i<st.length;i++){st[i].className='done';st[i].firstChild.innerHTML='&#10003;';}
-   setTimeout(function(){location.href=d.dest;},1400);return;
+   try{window.scrollTo(0,0)}catch(e){}
+   setTimeout(function(){gfOpenBot(d.dest)},2500);return;
   }
   if(d.wait){end=Date.now()+d.wait*1000;run();return;}
   msg.textContent=d.err||'Something went wrong. Please reload this page.';btn.disabled=false;
@@ -557,15 +603,36 @@ play.onclick=function(){if(running)return;score=0;left=20;sc.textContent='0';tm.
 """
 
 
+def _p3_top():
+    """The top of page 3: the video an admin sent with /ads_p30 (plays on its own, muted, with controls);
+    a photo / banner / ad code in the same slot is the fallback when there is no video or it cannot play."""
+    fallback = _slot("p3_top", "banner")
+    meta = _VIDEO_META.get("p3_top")
+    if not meta:
+        return f'<div class="vbox">{fallback}</div>'
+    src = f"/go-video/p3_top?v={int(meta.get('ts') or 0)}"
+    link = (meta.get("link") or "").strip()
+    more = (f'<a class="mini" href="{html.escape(link, quote=True)}" target="_blank" rel="noopener sponsored">Learn more</a>'
+            if link else "")
+    return (
+        '<div class="vbox"><div class="vwrap">'
+        f'<video id="vid" src="{html.escape(src, quote=True)}" muted loop autoplay playsinline webkit-playsinline '
+        'preload="auto" controls controlslist="nodownload noremoteplayback" disablepictureinpicture></video>'
+        f'{more}</div><div class="hidden" id="vfb">{fallback}</div></div>'
+    )
+
+
 def _render_p3(token, ticket, elapsed):
     left = max(0, int(WAIT_P3 - elapsed + 0.999))
     mm, ss = divmod(left, 60)
     main = (
         '<span class="tag">STEP 3 OF 3 &middot; FINAL</span>'
         '<h1>Play a quick game while you wait</h1>'
+        f'{_p3_top()}'
         '<p class="sub">Your verification completes in <b>the countdown below</b>. Keep this page open.</p>'
         f'<div class="clock" id="clock">{mm:02d}:{ss:02d}</div>'
         '<div class="bar"><i id="bar"></i></div>'
+        f'{_HINT}'
         '<div class="p3">'
         f'<div>{_slot("p3_left", "tall")}</div>'
         '<div class="game">'
@@ -581,9 +648,11 @@ def _render_p3(token, ticket, elapsed):
     inner = (
         f'<div id="main" style="width:100%;display:flex;flex-direction:column;align-items:center;gap:15px">{main}</div>'
         '<div class="fin hidden" id="done"><div class="tick">&#10003;</div>'
-        '<h1>Verification complete!</h1>'
-        '<p class="sub">Taking you back to the Goflix Bot on Telegram...</p>'
-        '<a class="btn" id="open" href="#" style="text-decoration:none;display:block;text-align:center">Open Goflix Bot &#10140;</a></div>'
+        '<h1>Thank you for choosing Goflix!</h1>'
+        '<p class="sub">Have a great day! &#127881;<br>Your verification was completed <b>successfully</b>.</p>'
+        '<p class="sub">Redirecting you to the Goflix Bot...</p>'
+        '<a class="btn" id="open" href="#" style="text-decoration:none;display:block;text-align:center">Open Goflix Bot &#10140;</a>'
+        '<p class="sub" style="font-size:12.5px">Not redirected? Tap the button above.</p></div>'
     )
     script = (_JS_P3.replace("%%K%%", _js(token)).replace("%%S%%", _js(ticket))
               .replace("%%TOTAL%%", str(max(WAIT_P3, 1))).replace("%%LEFT%%", str(left)))
@@ -695,6 +764,49 @@ async def ad_image_handler(request):
     )
 
 
+def _byte_range(header, size):
+    """-> (start, end, is_partial) or None when the Range cannot be satisfied (browsers and the iPhone
+    video player need real 206 answers, otherwise the video will not play / seek)."""
+    if not header:
+        return 0, size - 1, False
+    m = re.fullmatch(r"\s*bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*", header)
+    if not m or not (m.group(1) or m.group(2)):
+        return 0, size - 1, False
+    first, last = m.groups()
+    if first == "":
+        n = int(last)
+        if n == 0:
+            return None
+        start, end = max(0, size - n), size - 1
+    else:
+        start = int(first)
+        end = min(int(last), size - 1) if last else size - 1
+    if start >= size or start > end:
+        return None
+    return start, end, True
+
+
+async def video_handler(request):
+    """Plays the page-3 top video an admin sent to the bot with /ads_p30 (kept in MongoDB)."""
+    slot = request.match_info["slot"]
+    if slot not in VIDEO_SLOTS:
+        raise web.HTTPNotFound()
+    await refresh_ads()
+    got = await get_video(slot)
+    if not got:
+        raise web.HTTPNotFound()
+    ct, body = got
+    size = len(body)
+    parsed = _byte_range(request.headers.get("Range"), size)
+    if parsed is None:
+        return web.Response(status=416, headers={"Content-Range": f"bytes */{size}"})
+    start, end, partial = parsed
+    headers = {"Accept-Ranges": "bytes", "Cache-Control": "public, max-age=300", "X-Content-Type-Options": "nosniff"}
+    if partial:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    return web.Response(status=206 if partial else 200, body=body[start:end + 1], content_type=ct, headers=headers)
+
+
 def add_routes(routes):
     """Call this ONCE on plugins/route.py's route table, above its catch-all "/{path}" route."""
     routes.get(r"/go/{token}", allow_head=True)(page_handler)
@@ -703,6 +815,7 @@ def add_routes(routes):
     routes.post("/go-api/captcha")(captcha_api)
     routes.post("/go-api/next")(next_api)
     routes.get(r"/go-ad/{slot}", allow_head=True)(ad_image_handler)
+    routes.get(r"/go-video/{slot}", allow_head=True)(video_handler)
 
 
 # ============================================================================
@@ -755,6 +868,16 @@ _AD_KEY = "own_ad_"          # + slot  -> the HTML shown in that slot
 _AD_IMG_KEY = "own_ad_img_"  # + slot  -> {"ct": mime type, "b64": image data}
 _ads_cache = {"t": 0.0}
 
+# --- the page-3 top VIDEO (sent to the bot like a photo: /ads_p30) ---------------------------------
+# The video itself lives in its own MongoDB collection (raw bytes, not base64) so it never bloats the
+# bot-settings document; only a tiny info record (type, version, link) sits in the settings.
+AD_VIDEO_TYPES = ("video/mp4", "video/webm", "video/quicktime")
+MAX_AD_VIDEO_BYTES = 10_000_000   # ~10 MB per video - a short clip loads fast on a phone
+_VID_META_KEY = "own_ad_vid_"     # + slot -> {"ct", "ts", "size", "link"}
+_VID_COLL = "own_ad_videos"       # {_id: slot, ct, ts, data: bytes}
+_VIDEO_META = {}                  # slot -> info record (filled by refresh_ads)
+_VIDEO_CACHE = {}                 # slot -> (ts, content_type, bytes) kept in memory while serving
+
 
 async def refresh_ads(force=False):
     """Load the ads saved with the bot commands into memory (cached for 20 seconds). Never raises."""
@@ -772,6 +895,13 @@ async def refresh_ads(force=False):
                 _DB_ADS[k] = v.strip()
             else:
                 _DB_ADS.pop(k, None)
+        vmeta = await asyncio.gather(*[db.get_bot_setting(temp.ME, _VID_META_KEY + k, None) for k in VIDEO_SLOTS])
+        for k, m in zip(VIDEO_SLOTS, vmeta):
+            if isinstance(m, dict) and m.get("ts"):
+                _VIDEO_META[k] = m
+            else:
+                _VIDEO_META.pop(k, None)
+                _VIDEO_CACHE.pop(k, None)
         _ads_cache["t"] = time.time()
     except Exception as e:
         logger.warning(f"[OWN-SHORT] could not read the saved ads: {e}")
@@ -828,3 +958,65 @@ def ad_sources():
         else:
             out[k] = None
     return out
+
+
+def _vid_coll():
+    from database.users_chats_db import db
+    base = (getattr(db, "_dbs", None) or [None])[0] or db.db
+    return base[_VID_COLL]
+
+
+async def set_video(slot, content_type, data, link=""):
+    """Save the video for a slot (replaces an older one) and make it live."""
+    if slot not in VIDEO_SLOTS:
+        raise ValueError("this slot cannot play a video")
+    if content_type not in AD_VIDEO_TYPES:
+        content_type = "video/mp4"
+    if len(data) > MAX_AD_VIDEO_BYTES:
+        raise ValueError(f"video is too big (max {MAX_AD_VIDEO_BYTES // 1_000_000} MB) - send a shorter / smaller clip")
+    from database.users_chats_db import db
+    from utils import temp
+    ts = int(time.time())
+    await _vid_coll().replace_one({"_id": slot}, {"_id": slot, "ct": content_type, "ts": ts, "data": bytes(data)}, upsert=True)
+    await db.update_bot_setting(temp.ME, _VID_META_KEY + slot, {"ct": content_type, "ts": ts, "size": len(data), "link": link or ""})
+    _VIDEO_CACHE.pop(slot, None)
+    await refresh_ads(force=True)
+
+
+async def clear_video(slot):
+    """Remove the video of a slot (a photo / banner saved in the same slot then shows again)."""
+    if slot not in VIDEO_SLOTS:
+        raise ValueError("unknown slot")
+    from database.users_chats_db import db
+    from utils import temp
+    await db.update_bot_setting(temp.ME, _VID_META_KEY + slot, None)
+    try:
+        await _vid_coll().delete_one({"_id": slot})
+    except Exception as e:
+        logger.warning(f"[OWN-SHORT] could not delete the saved video: {e}")
+    _VIDEO_CACHE.pop(slot, None)
+    _VIDEO_META.pop(slot, None)
+    await refresh_ads(force=True)
+
+
+async def get_video(slot):
+    """-> (content_type, bytes) of the saved video, or None."""
+    meta = _VIDEO_META.get(slot)
+    if not meta:
+        return None
+    cached = _VIDEO_CACHE.get(slot)
+    if cached and cached[0] == meta.get("ts"):
+        return cached[1], cached[2]
+    doc = await _vid_coll().find_one({"_id": slot})
+    if not doc or not doc.get("data"):
+        return None
+    data = bytes(doc["data"])
+    ct = doc.get("ct") if doc.get("ct") in AD_VIDEO_TYPES else "video/mp4"
+    _VIDEO_CACHE.clear()
+    _VIDEO_CACHE[slot] = (doc.get("ts"), ct, data)
+    return ct, data
+
+
+def video_info():
+    """{'p3_top': {'size': bytes, 'link': ..., 'ts': ...}} for the slots that have a video."""
+    return {k: dict(v) for k, v in _VIDEO_META.items()}
