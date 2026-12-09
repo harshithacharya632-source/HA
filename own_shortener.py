@@ -31,7 +31,12 @@ with the OWN_SHORTENER_MODE environment variable (auto / on / off).
 
 How to add YOUR ads
 -------------------
-Paste your ad code (the <script> / <ins> / <iframe> / <a><img> code your ad network gives
+EASIEST - from the bot (admin, private chat), no redeploy:  /ads  shows every slot, and
+    /ads_p21 /ads_p22 /ads_p31 /ads_p32 /ads_p33  fill one (send a photo + link, or image link + link,
+    or raw ad code), /ads_clear p21 empties one. See plugins/own_ads_cmd.py. An ad saved this way wins
+    over the env vars / ADS below.
+
+Or paste your ad code (the <script> / <ins> / <iframe> / <a><img> code your ad network gives
 you) between the triple quotes of a slot in ADS below, or set it as an environment
 variable on Koyeb:  OWN_AD_P2_TOP, OWN_AD_P2_BOTTOM, OWN_AD_P3_LEFT, OWN_AD_P3_RIGHT,
 OWN_AD_P3_BOTTOM, and OWN_AD_HEAD (a script that must be in the page <head>).
@@ -87,9 +92,14 @@ ADS = {
 }
 
 
+AD_SLOTS = ("head", "p2_top", "p2_bottom", "p3_left", "p3_right", "p3_bottom")
+_DB_ADS = {}  # slot -> HTML saved by the /ads_p21 ... /ads_p33 bot commands (filled by refresh_ads)
+
+
 def _ad(slot):
-    """Your ad code for this slot ('' = empty -> the 'advertise here' box is shown)."""
-    return (os.environ.get("OWN_AD_" + slot.upper(), "") or ADS.get(slot, "") or "").strip()
+    """Your ad code for this slot ('' = empty -> the 'advertise here' box is shown).
+    Order: saved with a bot command  >  OWN_AD_* env var  >  the ADS dict above."""
+    return (_DB_ADS.get(slot, "") or os.environ.get("OWN_AD_" + slot.upper(), "") or ADS.get(slot, "") or "").strip()
 
 
 # ============================================================================
@@ -585,6 +595,7 @@ def _render_p3(token, ticket, elapsed):
 # ============================================================================
 async def page_handler(request):
     token = request.match_info["token"]
+    await refresh_ads()  # picks up ads saved with /ads_p21 ... (cached 20 s, never raises)
     if _parse_link(token) is None:
         return _error_page("This link has expired", "The verification link is not valid any more.")
     ticket = request.rel_url.query.get("k", "")
@@ -664,6 +675,26 @@ async def next_api(request):
     return web.json_response({"ok": True, "done": True, "dest": dest})
 
 
+async def ad_image_handler(request):
+    """Serves a banner that an admin sent to the bot with /ads_p21 ... (kept in MongoDB, so the
+    bot token never appears in a page)."""
+    slot = request.match_info["slot"]
+    if slot not in AD_SLOTS:
+        raise web.HTTPNotFound()
+    img = await get_ad_image(slot)
+    if not img:
+        raise web.HTTPNotFound()
+    try:
+        body = base64.b64decode(img["b64"])
+    except Exception:
+        raise web.HTTPNotFound()
+    ct = img.get("ct") if img.get("ct") in AD_IMAGE_TYPES else "image/jpeg"
+    return web.Response(
+        body=body, content_type=ct,
+        headers={"Cache-Control": "public, max-age=300", "X-Content-Type-Options": "nosniff"},
+    )
+
+
 def add_routes(routes):
     """Call this ONCE on plugins/route.py's route table, above its catch-all "/{path}" route."""
     routes.get(r"/go/{token}", allow_head=True)(page_handler)
@@ -671,6 +702,7 @@ def add_routes(routes):
     routes.get("/go-api/newcap")(new_captcha_api)
     routes.post("/go-api/captcha")(captcha_api)
     routes.post("/go-api/next")(next_api)
+    routes.get(r"/go-ad/{slot}", allow_head=True)(ad_image_handler)
 
 
 # ============================================================================
@@ -711,4 +743,88 @@ async def set_mode(mode):
 
 def ad_slots_status():
     """{'p2_top': True/False, ...}  True = YOUR ad code is in that slot."""
-    return {k: bool(_ad(k)) for k in ("head", "p2_top", "p2_bottom", "p3_left", "p3_right", "p3_bottom")}
+    return {k: bool(_ad(k)) for k in AD_SLOTS}
+
+
+# ============================================================================
+# 8) ADS SAVED WITH BOT COMMANDS (/ads_p21 ... /ads_p33, see plugins/own_ads_cmd.py)
+# ============================================================================
+AD_IMAGE_TYPES = ("image/jpeg", "image/png", "image/webp", "image/gif")
+MAX_AD_IMAGE_BYTES = 1_500_000  # per banner; Telegram photos are normally far smaller
+_AD_KEY = "own_ad_"          # + slot  -> the HTML shown in that slot
+_AD_IMG_KEY = "own_ad_img_"  # + slot  -> {"ct": mime type, "b64": image data}
+_ads_cache = {"t": 0.0}
+
+
+async def refresh_ads(force=False):
+    """Load the ads saved with the bot commands into memory (cached for 20 seconds). Never raises."""
+    if not force and time.time() - _ads_cache["t"] < 20:
+        return
+    try:
+        from database.users_chats_db import db
+        from utils import temp
+        if not temp.ME:
+            return
+        import asyncio
+        values = await asyncio.gather(*[db.get_bot_setting(temp.ME, _AD_KEY + k, "") for k in AD_SLOTS])
+        for k, v in zip(AD_SLOTS, values):
+            if isinstance(v, str) and v.strip():
+                _DB_ADS[k] = v.strip()
+            else:
+                _DB_ADS.pop(k, None)
+        _ads_cache["t"] = time.time()
+    except Exception as e:
+        logger.warning(f"[OWN-SHORT] could not read the saved ads: {e}")
+
+
+async def set_ad(slot, html_code, image=None):
+    """Save the HTML for a slot. image = (mime_type, bytes) when a banner was uploaded (else None,
+    which also removes an older uploaded banner)."""
+    if slot not in AD_SLOTS:
+        raise ValueError("unknown slot")
+    from database.users_chats_db import db
+    from utils import temp
+    if image:
+        ct, data = image
+        if ct not in AD_IMAGE_TYPES:
+            raise ValueError("only JPG, PNG, WEBP or GIF images are allowed")
+        if len(data) > MAX_AD_IMAGE_BYTES:
+            raise ValueError("image is too big (max 1.5 MB) - send it as a normal photo, not as a file")
+        await db.update_bot_setting(temp.ME, _AD_IMG_KEY + slot, {"ct": ct, "b64": base64.b64encode(data).decode()})
+    else:
+        await db.update_bot_setting(temp.ME, _AD_IMG_KEY + slot, None)
+    await db.update_bot_setting(temp.ME, _AD_KEY + slot, html_code)
+    await refresh_ads(force=True)
+
+
+async def clear_ad(slot):
+    """Remove what a bot command saved in a slot (an OWN_AD_* env var / the ADS dict then shows again)."""
+    if slot not in AD_SLOTS:
+        raise ValueError("unknown slot")
+    from database.users_chats_db import db
+    from utils import temp
+    await db.update_bot_setting(temp.ME, _AD_KEY + slot, "")
+    await db.update_bot_setting(temp.ME, _AD_IMG_KEY + slot, None)
+    await refresh_ads(force=True)
+
+
+async def get_ad_image(slot):
+    from database.users_chats_db import db
+    from utils import temp
+    if not temp.ME:
+        return None
+    img = await db.get_bot_setting(temp.ME, _AD_IMG_KEY + slot, None)
+    return img if isinstance(img, dict) and img.get("b64") else None
+
+
+def ad_sources():
+    """{'p2_top': 'bot' | 'env/file' | None, ...} - where each slot's ad comes from."""
+    out = {}
+    for k in AD_SLOTS:
+        if _DB_ADS.get(k):
+            out[k] = "bot"
+        elif (os.environ.get("OWN_AD_" + k.upper(), "") or ADS.get(k, "") or "").strip():
+            out[k] = "env/file"
+        else:
+            out[k] = None
+    return out
