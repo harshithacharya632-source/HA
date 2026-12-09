@@ -35,10 +35,12 @@ async def _status_text():
         f"Mode: {_MODE_TEXT[mode]}\n"
         f"Page 2 wait: <b>{_mins(own_shortener.WAIT_P2)}</b> | Page 3 wait: <b>{_mins(own_shortener.WAIT_P3)}</b>\n"
         f"Link works for: <b>{own_shortener.LINK_TTL // 3600} h</b>\n"
+        f"Page 3 top video: <b>{'✅ saved' if own_shortener.video_info() else 'none'}</b> (<code>/ads_p30</code>)\n"
         f"Ad slots with your ad: <b>{', '.join(filled) or 'none'}</b>\n"
         f"Empty ad slots: <b>{', '.join(empty) or 'none'}</b>\n\n"
         "<code>/own_shortener auto</code> | <code>on</code> | <code>off</code> | <code>test</code>\n"
-        "Ads: <code>/ads</code> shows the slots, <code>/ads_p21</code> ... <code>/ads_p33</code> fill them"
+        "Ads: <code>/ads</code> shows the slots, <code>/ads_p21</code> ... <code>/ads_p33</code> fill them\n"
+        "Page 3 video: send a video with the caption <code>/ads_p30 https://link</code>"
     )
 
 
