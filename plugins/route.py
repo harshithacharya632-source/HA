@@ -23,6 +23,7 @@ from TechVJ.util.file_properties import get_hash, get_name
 from database.ia_filterdb import get_search_results
 from utils import is_premium_user
 from upi_qr import upi_enabled, verify_pay_sig, render_pay_page, render_open_page, UPI_APPS
+from own_shortener import add_routes as add_own_shortener_routes
 
 WEBAPP_DIR = os.path.normpath(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "webapp")
@@ -150,6 +151,11 @@ async def upi_open_page(request: web.Request):
         raise web.HTTPNotFound()
     page = render_open_page(app_key or None, request.headers.get("User-Agent", ""))
     return web.Response(text=page, content_type="text/html", headers={"Cache-Control": "no-store"})
+
+
+# ---------------- GOFLIX OWN VERIFICATION SHORTENER (3 pages: captcha / wait + ads / game + ads) ----------------
+# /go/<token>, /go-cap and /go-api/* - see own_shortener.py. Must stay above the catch-all "/{path}" route.
+add_own_shortener_routes(routes)
 
 
 # ---------------- CONFIG: tell the frontend the real, configured stream URL ----------------
