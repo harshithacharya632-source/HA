@@ -26,6 +26,7 @@ def _mins(seconds):
 
 async def _status_text():
     mode = await own_shortener.get_mode()
+    await own_shortener.refresh_ads(force=True)
     slots = own_shortener.ad_slots_status()
     filled = [k for k, v in slots.items() if v]
     empty = [k for k, v in slots.items() if not v and k != "head"]
@@ -36,7 +37,8 @@ async def _status_text():
         f"Link works for: <b>{own_shortener.LINK_TTL // 3600} h</b>\n"
         f"Ad slots with your ad: <b>{', '.join(filled) or 'none'}</b>\n"
         f"Empty ad slots: <b>{', '.join(empty) or 'none'}</b>\n\n"
-        "<code>/own_shortener auto</code> | <code>on</code> | <code>off</code> | <code>test</code>"
+        "<code>/own_shortener auto</code> | <code>on</code> | <code>off</code> | <code>test</code>\n"
+        "Ads: <code>/ads</code> shows the slots, <code>/ads_p21</code> ... <code>/ads_p33</code> fill them"
     )
 
 
