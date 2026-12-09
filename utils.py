@@ -597,6 +597,20 @@ async def check_token(bot, userid, token):
         return False
 
 
+def _relax_bypass_check_for_own_link(user_id, token):
+    """Links from the Goflix own shortener (own_shortener.py) enforce their waits on the server, so a
+    real user can never finish faster than the two page waits. The bypass check
+    (MIN_VERIFY_SECONDS, default 50) is lowered to that time for these links, otherwise a quick
+    user would be flagged as a bypass even though they waited properly."""
+    try:
+        import own_shortener
+        shift = MIN_VERIFY_SECONDS - own_shortener.verify_min_seconds()
+        if shift > 0:
+            TOKEN_ISSUED_AT[user_id][token] -= shift
+    except Exception as e:
+        logger.warning(f"[VERIFY] could not relax the bypass check for the own shortener link: {e}")
+
+
 async def get_token(bot, userid, link, pending_data=None):
     user = await _resolve_user(bot, userid)
     if not await db.is_user_exist(user.id):
@@ -611,7 +625,26 @@ async def get_token(bot, userid, link, pending_data=None):
     TOKENS[user.id] = {token: False}
     TOKEN_ISSUED_AT[user.id] = {token: time.time()}
     link = f"{link}verify-{user.id}-{token}"
+    # Goflix OWN shortener (own_shortener.py, switch: /own_shortener on | off | auto)
+    own_mode = "auto"
+    try:
+        import own_shortener
+        own_mode = await own_shortener.get_mode()
+        if own_mode == "on":
+            _relax_bypass_check_for_own_link(user.id, token)
+            return own_shortener.make_own_link(link)
+    except Exception as e:
+        logger.warning(f"[VERIFY] own shortener unavailable: {e}")
     shortened_verify_url = await get_verify_shorted_link(link, VERIFY_SHORTLINK_URL, VERIFY_SHORTLINK_API)
+    if shortened_verify_url == link and own_mode != "off":
+        # the outside shortener did not work (get_verify_shorted_link hands the raw link back, which
+        # would let the user skip verification) -> use the Goflix pages instead
+        try:
+            logger.warning("[VERIFY] outside shortener failed - using the Goflix own shortener")
+            _relax_bypass_check_for_own_link(user.id, token)
+            return own_shortener.make_own_link(link)
+        except Exception as e:
+            logger.warning(f"[VERIFY] own shortener fallback failed: {e}")
     if VERIFY_SECOND_SHORTNER == True:
         snd_link = await get_verify_shorted_link(shortened_verify_url, VERIFY_SND_SHORTLINK_URL, VERIFY_SND_SHORTLINK_API)
         return str(snd_link)
