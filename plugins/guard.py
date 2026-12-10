@@ -82,15 +82,25 @@ async def is_admin(client, chat_id, user_id):
 _ADMIN_SEEN = {}
 
 
+_NOT_ADMIN_SEEN = {}
+_NOT_ADMIN_TTL = 120
+
+
 async def is_admin_cached(client, chat_id, user_id):
     seen = _ADMIN_SEEN.get((chat_id, user_id))
     if seen and time.time() - seen < 60:
         return True
+    # SPEED FIX: normal members were asked about on EVERY message (only admins were remembered),
+    # so each search in a guarded group waited for a get_chat_member round trip first. Non-admins
+    # are now remembered for 2 minutes too (a newly promoted admin is recognised within 2 minutes).
+    seen = _NOT_ADMIN_SEEN.get((chat_id, user_id))
+    if seen and time.time() - seen < _NOT_ADMIN_TTL:
+        return False
     ok = await is_admin(client, chat_id, user_id)
-    if ok:
-        if len(_ADMIN_SEEN) > 20000:
-            _ADMIN_SEEN.clear()
-        _ADMIN_SEEN[(chat_id, user_id)] = time.time()
+    cache = _ADMIN_SEEN if ok else _NOT_ADMIN_SEEN
+    if len(cache) > 20000:
+        cache.clear()
+    cache[(chat_id, user_id)] = time.time()
     return ok
 
 
