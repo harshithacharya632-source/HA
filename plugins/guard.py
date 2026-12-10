@@ -1,4 +1,5 @@
 import re
+import time
 import asyncio
 from datetime import datetime, timedelta
 from pyrogram import Client, filters
@@ -73,6 +74,24 @@ async def is_admin(client, chat_id, user_id):
         return m.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
     except:
         return False
+
+
+# SPEED FIX: _check_and_act() runs on EVERY group message and asked Telegram (get_chat_member) whether
+# the sender is an admin each time, before the search could start. Admins are remembered for 60 s.
+# Only used by the message guard; /ban, /mute etc. still use the live is_admin() above.
+_ADMIN_SEEN = {}
+
+
+async def is_admin_cached(client, chat_id, user_id):
+    seen = _ADMIN_SEEN.get((chat_id, user_id))
+    if seen and time.time() - seen < 60:
+        return True
+    ok = await is_admin(client, chat_id, user_id)
+    if ok:
+        if len(_ADMIN_SEEN) > 20000:
+            _ADMIN_SEEN.clear()
+        _ADMIN_SEEN[(chat_id, user_id)] = time.time()
+    return ok
 
 
 async def get_group_admins(client, chat_id):
@@ -1477,7 +1496,7 @@ async def _check_and_act(client: Client, message: Message):
     if not s.get("enabled", False):
         return
 
-    if await is_admin(client, chat_id, user_id):
+    if await is_admin_cached(client, chat_id, user_id):
         return
 
     text = message.text or message.caption or ""
