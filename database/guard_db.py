@@ -1,4 +1,3 @@
-
 # Goflix Guard DB - by Harshi
 
 import asyncio
@@ -68,13 +67,28 @@ async def update_settings(chat_id: int, data: dict):
         )
     finally:
         _SETTINGS_CACHE.pop(chat_id, None)
+        _PENDING_CACHE.clear()      # a pending "send me the value" state may have started / ended
+
+# SPEED FIX: get_pending_chats() ran on EVERY private message (twice: pm_text and pm_value_listener)
+# as a database query, before the movie search could start. Pending states are only created and
+# cleared through update_settings() above, which empties this cache, so the answer stays exact while
+# normal users' messages are answered from memory.
+_PENDING_CACHE = {}
+_PENDING_TTL = 300
+
 
 async def get_pending_chats(admin_id: int) -> list:
-    # not cached on purpose: the "waiting for the admin's next message" state must be exact
-    return await _in_thread(lambda: list(guard_settings_col.find({
+    hit = _PENDING_CACHE.get(admin_id)
+    if hit and time.time() - hit[0] < _PENDING_TTL:
+        return copy.deepcopy(hit[1])
+    docs = await _in_thread(lambda: list(guard_settings_col.find({
         "_pending_admin": admin_id,
         "_pending_field": {"$exists": True, "$ne": None}
     })))
+    if len(_PENDING_CACHE) > 20000:
+        _PENDING_CACHE.clear()
+    _PENDING_CACHE[admin_id] = (time.time(), docs)
+    return copy.deepcopy(docs)
 
 
 # ── Warns ─────────────────────────────────────────────────────────────────────
