@@ -60,14 +60,36 @@ class temp(object):
     IMDB_CAP = {}
 
 
+# SPEED FIX: this ran on EVERY group message and made 2 Telegram API calls per force-sub channel
+# (get_chat + get_chat_member) before the search could even start. Now: the channel's title / invite
+# link is cached for an hour, and a user who was seen as a member is not asked again for 5 minutes.
+# A user who has NOT joined is checked on every message, exactly as before.
+_FSUB_CHAT_TTL = 3600
+_FSUB_JOINED_TTL = 300
+_FSUB_CHAT = {}      # channel id -> (time, title, invite_link)
+_FSUB_JOINED = {}    # (user id, channel id) -> time
+
+
 async def pub_is_subscribed(bot, query, channel):
     btn = []
+    user_id = query.from_user.id
     for id in channel:
-        chat = await bot.get_chat(int(id))
+        cid = int(id)
+        seen = _FSUB_JOINED.get((user_id, cid))
+        if seen and time.time() - seen < _FSUB_JOINED_TTL:
+            continue
+        info = _FSUB_CHAT.get(cid)
+        if not info or time.time() - info[0] >= _FSUB_CHAT_TTL:
+            chat = await bot.get_chat(cid)
+            info = (time.time(), chat.title, chat.invite_link)
+            _FSUB_CHAT[cid] = info
         try:
-            await bot.get_chat_member(id, query.from_user.id)
+            await bot.get_chat_member(id, user_id)
+            if len(_FSUB_JOINED) > 50000:
+                _FSUB_JOINED.clear()
+            _FSUB_JOINED[(user_id, cid)] = time.time()
         except UserNotParticipant:
-            btn.append([InlineKeyboardButton(f'Join {chat.title}', url=chat.invite_link)])
+            btn.append([InlineKeyboardButton(f'Join {info[1]}', url=info[2])])
         except Exception as e:
             pass
     return btn
@@ -219,15 +241,36 @@ async def search_gagala(text):
     return [title.getText() for title in titles]
 
 
+# SPEED FIX: get_settings() is called several times for EVERY search (give_filter, manual_filters,
+# auto_filter ...) and every button tap, and each call was a MongoDB round trip. The settings of a
+# group are now cached for SETTINGS_TTL seconds. save_group_settings() clears the cache at once, so
+# a changed setting applies immediately. A COPY is returned, so a caller changing the dict can never
+# change the cache (or the shared default settings).
+import copy as _copy
+SETTINGS_TTL = 20
+_SETTINGS_CACHE = {}
+
+
 async def get_settings(group_id):
+    key = int(group_id)
+    hit = _SETTINGS_CACHE.get(key)
+    if hit and time.time() - hit[0] < SETTINGS_TTL:
+        return _copy.deepcopy(hit[1])
     settings = await db.get_settings(group_id)
-    return settings
+    if len(_SETTINGS_CACHE) > 3000:
+        _SETTINGS_CACHE.clear()
+    _SETTINGS_CACHE[key] = (time.time(), settings)
+    return _copy.deepcopy(settings)
 
 
 async def save_group_settings(group_id, key, value):
-    current = await get_settings(group_id)
+    # read FRESH from the database (not the cache) so two quick changes never overwrite each other
+    current = _copy.deepcopy(await db.get_settings(group_id))
     current.update({key: value})
-    await db.update_settings(group_id, current)
+    try:
+        await db.update_settings(group_id, current)
+    finally:
+        _SETTINGS_CACHE.pop(int(group_id), None)
 
 
 def get_size(size):
