@@ -85,6 +85,25 @@ except Exception as e:
     print(f"[startup] create_search_index() failed: {e}")
 
 
+def create_lookup_indexes():
+    """SPEED FIX: get_file_details() (every file button, every /start file link, every "get file
+    again") and the duplicate check of save_file() look files up by `file_id` / name+size. There was
+    NO index for that, so each click scanned the whole files collection of EVERY file database.
+    Non-unique indexes, so nothing already stored can conflict. An index that already exists is a
+    no-op. Runs in a background thread so a first-time build never delays the bot's start."""
+    for collection in file_cols:
+        for keys in ([('file_id', 1)], [('file_name', 1), ('file_size', 1)]):
+            try:
+                collection.create_index(keys, background=True)
+            except Exception as e:
+                print(f"[files] could not create index {keys} on {collection.full_name}: {e}")
+    print("[files] lookup indexes ready (file_id, file_name+file_size)")
+
+
+import threading as _threading
+_threading.Thread(target=create_lookup_indexes, name="file-index-setup", daemon=True).start()
+
+
 def warn_if_name_index_is_unique():
     """Same-name files of different sizes can only be stored if the DB has no
     UNIQUE index on file_name alone (an index left over from an older setup
