@@ -1,6 +1,10 @@
-# Don't Remove Credit @VJ_Botz
+
 # Goflix Guard DB - by Harshi
 
+import asyncio
+import copy
+import time
+from concurrent.futures import ThreadPoolExecutor
 import pymongo
 from datetime import datetime
 from info import OTHER_DB_URI, DATABASE_NAME
@@ -15,33 +19,62 @@ guard_banned_col   = mydb["guard_banned"]
 
 # ── Settings ──────────────────────────────────────────────────────────────────
 
+# SPEED FIX: these used to call pymongo (BLOCKING) directly inside `async def`, on EVERY group
+# message and EVERY private message. While Mongo answered, the whole bot's event loop was frozen
+# (no other search, button or message was handled), so searches queued behind each other.
+# Now: the blocking call runs in a worker thread, and the guard settings of a chat are cached for
+# a few seconds. update_settings() clears the cache, so a changed setting applies at once.
+_GUARD_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix="guarddb")
+_SETTINGS_TTL = 30
+_SETTINGS_CACHE = {}
+
+
+async def _in_thread(fn, *args):
+    return await asyncio.get_running_loop().run_in_executor(_GUARD_POOL, fn, *args)
+
+
+def _default_settings(chat_id):
+    return {
+        "chat_id":       chat_id,
+        "enabled":       False,
+        "link_guard":    True,
+        "forward_guard": True,
+        "longmsg_guard": True,
+        "word_limit":    100,
+        "warn1_mute":    30,
+        "warn2_mute":    180,
+    }
+
+
 async def get_settings(chat_id: int) -> dict:
-    doc = guard_settings_col.find_one({"chat_id": chat_id})
-    if not doc:
-        return {
-            "chat_id":       chat_id,
-            "enabled":       False,
-            "link_guard":    True,
-            "forward_guard": True,
-            "longmsg_guard": True,
-            "word_limit":    100,
-            "warn1_mute":    30,
-            "warn2_mute":    180,
-        }
-    return doc
+    hit = _SETTINGS_CACHE.get(chat_id)
+    if hit and time.time() - hit[0] < _SETTINGS_TTL:
+        return copy.deepcopy(hit[1])
+    doc = await _in_thread(guard_settings_col.find_one, {"chat_id": chat_id})
+    result = doc if doc else _default_settings(chat_id)
+    if len(_SETTINGS_CACHE) > 2000:
+        _SETTINGS_CACHE.clear()
+    _SETTINGS_CACHE[chat_id] = (time.time(), result)
+    return copy.deepcopy(result)
 
 async def update_settings(chat_id: int, data: dict):
-    guard_settings_col.update_one(
-        {"chat_id": chat_id},
-        {"$set": data},
-        upsert=True
-    )
+    try:
+        await _in_thread(
+            lambda: guard_settings_col.update_one(
+                {"chat_id": chat_id},
+                {"$set": data},
+                upsert=True
+            )
+        )
+    finally:
+        _SETTINGS_CACHE.pop(chat_id, None)
 
 async def get_pending_chats(admin_id: int) -> list:
-    return list(guard_settings_col.find({
+    # not cached on purpose: the "waiting for the admin's next message" state must be exact
+    return await _in_thread(lambda: list(guard_settings_col.find({
         "_pending_admin": admin_id,
         "_pending_field": {"$exists": True, "$ne": None}
-    }))
+    })))
 
 
 # ── Warns ─────────────────────────────────────────────────────────────────────
