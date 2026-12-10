@@ -63,6 +63,8 @@ import sys
 from datetime import datetime
 from types import SimpleNamespace
 
+from utils import run_in_background, expire_later
+
 logger = logging.getLogger(__name__)
 
 LIB_TTL = 3600                                                    # reload the title list every hour
@@ -610,13 +612,16 @@ def _install(pf):
                 spell_check_del = await reply_msg.edit_text(
                     text=pf.script.CUDNT_FND.format(mv_rqst),
                     reply_markup=pf.InlineKeyboardMarkup(btn))
-                # Suggestion messages always clean themselves up after 30s.
-                await asyncio.sleep(30)
-                try:
-                    await spell_check_del.delete()
-                except Exception:
-                    pass
-                pf.SPELL_CHECK.pop(mv_id, None)
+                # Suggestion messages always clean themselves up after 30s - in the BACKGROUND
+                # (SPEED FIX: waiting here kept a Pyrogram worker busy for 30 s per "not found").
+                async def _drop_suggestions(m=spell_check_del, key=mv_id):
+                    await asyncio.sleep(30)
+                    try:
+                        await m.delete()
+                    except Exception:
+                        pass
+                    pf.SPELL_CHECK.pop(key, None)
+                run_in_background(_drop_suggestions())
                 return
             except Exception as e:
                 pf.logger.exception(e)
@@ -630,11 +635,7 @@ def _install(pf):
                 pf.logger.exception(e)
         if not not_found_shown:
             await _show_not_found()
-        await asyncio.sleep(30)
-        try:
-            await reply_msg.delete()
-        except Exception:
-            pass
+        expire_later(30, [reply_msg])   # SPEED FIX: background, the worker is free at once
 
     # ------------------------------------------------------------------
     pf.filter_and_rank = filter_and_rank
