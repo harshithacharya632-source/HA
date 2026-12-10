@@ -43,6 +43,47 @@ SMART_OPEN = '“'
 SMART_CLOSE = '”'
 START_CHAR = ("'", '"', SMART_OPEN)  # FIXED: Single quotes
 
+# ── SPEED FIX: auto-delete timers run in the BACKGROUND ──────────────────────
+# Pyrogram handles updates with a fixed number of workers (150). Every file delivery used to
+# `await asyncio.sleep(FILE_DELETE_SECONDS)` INSIDE the handler, so each delivered file kept one
+# worker busy for minutes. Once enough files were sent, every worker was sleeping and new
+# searches / button clicks / verify links waited in the queue -> "bot replies late everywhere".
+# The timer now runs as its own task and the handler returns at once.
+_BG_TASKS = set()
+
+
+def run_in_background(coro):
+    task = asyncio.ensure_future(coro)
+    _BG_TASKS.add(task)                      # keep a reference so the task is not garbage-collected
+    task.add_done_callback(_BG_TASKS.discard)
+    return task
+
+
+async def _expire_later(delay, delete=(), edit_msg=None, edit_text=None, edit_markup=None):
+    await asyncio.sleep(delay)
+    for m in delete:
+        if m is None:
+            continue
+        try:
+            await m.delete()
+        except Exception:
+            pass
+    if edit_msg is not None and edit_text:
+        try:
+            if edit_markup is not None:
+                await edit_msg.edit_text(edit_text, reply_markup=edit_markup)
+            else:
+                await edit_msg.edit_text(edit_text)
+        except Exception:
+            pass
+
+
+def expire_later(delay, delete=(), edit_msg=None, edit_text=None, edit_markup=None):
+    """Delete `delete` (and optionally edit `edit_msg`) after `delay` seconds, without holding the handler."""
+    return run_in_background(_expire_later(delay, list(delete), edit_msg, edit_text, edit_markup))
+
+
+
 class temp(object):
     BANNED_USERS = []
     BANNED_CHATS = []
@@ -96,8 +137,16 @@ async def pub_is_subscribed(bot, query, channel):
 
 
 async def is_subscribed(bot, query):
+    # SPEED FIX: asked Telegram (get_chat_member) on EVERY /start file link and "try again". A user
+    # seen as a member is remembered for _FSUB_JOINED_TTL seconds (same as pub_is_subscribed above);
+    # someone who has NOT joined is still checked every time, so joining works at once.
+    uid = query.from_user.id
+    key = (uid, "AUTH", AUTH_CHANNEL)
+    seen = _FSUB_JOINED.get(key)
+    if seen and time.time() - seen < _FSUB_JOINED_TTL:
+        return True
     try:
-        user_data = await bot.get_chat_member(AUTH_CHANNEL, query.from_user.id)
+        user_data = await bot.get_chat_member(AUTH_CHANNEL, uid)
     except UserNotParticipant:
         return False
     except Exception as e:
@@ -105,6 +154,9 @@ async def is_subscribed(bot, query):
         return False
     else:
         if user_data.status != enums.ChatMemberStatus.BANNED:
+            if len(_FSUB_JOINED) > 50000:
+                _FSUB_JOINED.clear()
+            _FSUB_JOINED[key] = time.time()
             return True
     return False
 
@@ -615,14 +667,45 @@ async def _resolve_user(bot, userid):
         return _FallbackUser(userid)
 
 
-async def check_token(bot, userid, token):
-    user = await _resolve_user(bot, userid)
-    if not await db.is_user_exist(user.id):
+# SPEED FIX: every verify step (check / new link / redeem) used to call bot.get_users() (a Telegram
+# round trip) and db.is_user_exist() (a database round trip) first - only to add brand-new users.
+# A user seen once is remembered here, so later steps skip both. get_users() is now only called for
+# a user who really is not in the database yet (their name is needed for the log message).
+_KNOWN_USERS = set()
+
+
+async def _register_user(bot, userid):
+    """-> the user id as int. Adds the user to the database (and logs them) the first time only."""
+    try:
+        uid = int(userid)
+    except (TypeError, ValueError):
+        user = await _resolve_user(bot, userid)
+        uid = user.id
+    if uid in _KNOWN_USERS:
+        return uid
+    if not await db.is_user_exist(uid):
+        user = await _resolve_user(bot, uid)
         await db.add_user(user.id, user.first_name)
         try:
             await bot.send_message(LOG_CHANNEL, script.LOG_TEXT_P.format(user.id, user.mention))
         except Exception:
             pass
+    if len(_KNOWN_USERS) > 200000:
+        _KNOWN_USERS.clear()
+    _KNOWN_USERS.add(uid)
+    return uid
+
+
+class _Uid:
+    """Just the `.id` the verify functions below need."""
+    __slots__ = ("id",)
+
+    def __init__(self, uid):
+        self.id = uid
+
+
+async def check_token(bot, userid, token):
+    user = _Uid(await _register_user(bot, userid))
     if user.id in TOKENS.keys():
         TKN = TOKENS[user.id]
         if token in TKN.keys():
@@ -656,13 +739,7 @@ def _relax_bypass_check_for_own_link(user_id, token):
 
 
 async def get_token(bot, userid, link, pending_data=None):
-    user = await _resolve_user(bot, userid)
-    if not await db.is_user_exist(user.id):
-        await db.add_user(user.id, user.first_name)
-        try:
-            await bot.send_message(LOG_CHANNEL, script.LOG_TEXT_P.format(user.id, user.mention))
-        except Exception:
-            pass
+    user = _Uid(await _register_user(bot, userid))
     if pending_data:
         PENDING[user.id] = pending_data
     token = ''.join(random.choices(string.ascii_letters + string.digits, k=7))
@@ -705,13 +782,7 @@ async def get_token(bot, userid, link, pending_data=None):
 
 
 async def verify_user(bot, userid, token):
-    user = await _resolve_user(bot, userid)
-    if not await db.is_user_exist(user.id):
-        await db.add_user(user.id, user.first_name)
-        try:
-            await bot.send_message(LOG_CHANNEL, script.LOG_TEXT_P.format(user.id, user.mention))
-        except Exception:
-            pass
+    user = _Uid(await _register_user(bot, userid))
     TOKENS[user.id] = {token: True}
     tz = pytz.timezone('Asia/Kolkata')
     today = date.today()
@@ -726,15 +797,15 @@ async def verify_user(bot, userid, token):
 
 
 async def check_verification(bot, userid):
-    user = await _resolve_user(bot, userid)
-    if not await db.is_user_exist(user.id):
-        await db.add_user(user.id, user.first_name)
-        try:
-            await bot.send_message(LOG_CHANNEL, script.LOG_TEXT_P.format(user.id, user.mention))
-        except Exception:
-            pass
-    tz = pytz.timezone('Asia/Kolkata')
     today = date.today()
+    try:
+        uid = int(userid)
+    except (TypeError, ValueError):
+        uid = None
+    # SPEED FIX: answer from memory first - a user verified today needs no Telegram / database call.
+    if uid is not None and uid in VERIFIED and VERIFIED[uid] >= str(today):
+        return True
+    user = _Uid(await _register_user(bot, userid))
     if user.id in VERIFIED.keys():
         EXP = VERIFIED[user.id]
         years, month, day = EXP.split('-')
