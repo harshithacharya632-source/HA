@@ -148,6 +148,7 @@ class PremiumShareMixin:
                 pass
             raise
         self._link_cache.pop(device_id, None)
+        self._forget_premium()
         count = await self.premium_logins.count_documents({"owner_id": owner})
         return "ok", {"owner_id": owner, "expiry": owner_exp, "devices": count}
 
@@ -168,6 +169,7 @@ class PremiumShareMixin:
             return None
         res = await self.premium_logins.delete_one(flt)
         self._link_cache.pop(int(device_id), None)
+        self._forget_premium()
         return doc if res and res.deleted_count else None
 
     async def unlink_all_devices(self, owner_id):
@@ -176,6 +178,7 @@ class PremiumShareMixin:
             await self.premium_logins.delete_many({"owner_id": int(owner_id)})
             for d in devices:
                 self._link_cache.pop(int(d["device_id"]), None)
+            self._forget_premium()
         return devices
 
     # ── premium transfer ────────────────────────────────────────────────
@@ -207,6 +210,7 @@ class PremiumShareMixin:
         res = await self.users.update_one({"id": from_id, "expiry_time": exp}, {"$set": sender_set})
         if not res or res.modified_count != 1:
             return "changed", None
+        self._forget_premium()
         # 2) give it to the receiver (added on top of anything they still have)
         try:
             dst = await self.get_user(to_id)
@@ -218,6 +222,7 @@ class PremiumShareMixin:
         except Exception as e:
             try:                                   # could not credit them -> give it back to the sender
                 await self.users.update_one({"id": from_id}, {"$set": {"expiry_time": exp}})
+                self._forget_premium()
             except Exception as e2:
                 logger.error(f"[premium_transfer] CRITICAL could not restore premium of {from_id} "
                              f"(expiry was {exp}) after failed transfer to {to_id}: {e2}")
