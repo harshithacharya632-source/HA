@@ -528,7 +528,8 @@ async def get_verify_shorted_link(link, url, api):
 
     params = {"api": API, "url": quote(link)}
     try:
-        async with aiohttp.ClientSession() as session:
+        # 6 s limit: aiohttp's default is 5 MINUTES, so a slow shortener API used to freeze the verify step
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6)) as session:
             async with session.get(api_url, params=params) as response:
                 if response.status == 200:
                     result = await response.json()
@@ -630,21 +631,29 @@ async def get_token(bot, userid, link, pending_data=None):
     try:
         import own_shortener
         own_mode = await own_shortener.get_mode()
-        if own_mode == "on":
+        if own_mode == "on" or (own_mode == "auto" and not own_shortener.external_is_ok()):
+            # "on" = always; "auto" + outside shortener slow/down = Goflix pages until it is fast again
             _relax_bypass_check_for_own_link(user.id, token)
             return own_shortener.make_own_link(link)
     except Exception as e:
         logger.warning(f"[VERIFY] own shortener unavailable: {e}")
+    _api_t0 = time.monotonic()
     shortened_verify_url = await get_verify_shorted_link(link, VERIFY_SHORTLINK_URL, VERIFY_SHORTLINK_API)
     if shortened_verify_url == link and own_mode != "off":
         # the outside shortener did not work (get_verify_shorted_link hands the raw link back, which
         # would let the user skip verification) -> use the Goflix pages instead
         try:
             logger.warning("[VERIFY] outside shortener failed - using the Goflix own shortener")
+            own_shortener.mark_external_bad("its API failed or timed out")
             _relax_bypass_check_for_own_link(user.id, token)
             return own_shortener.make_own_link(link)
         except Exception as e:
             logger.warning(f"[VERIFY] own shortener fallback failed: {e}")
+    elif own_mode == "auto":
+        try:                       # tests the new link in the background; slow -> next users get the Goflix pages
+            own_shortener.note_external_result(shortened_verify_url, time.monotonic() - _api_t0)
+        except Exception as e:
+            logger.warning(f"[VERIFY] could not test the outside shortener: {e}")
     if VERIFY_SECOND_SHORTNER == True:
         snd_link = await get_verify_shorted_link(shortened_verify_url, VERIFY_SND_SHORTLINK_URL, VERIFY_SND_SHORTLINK_API)
         return str(snd_link)
