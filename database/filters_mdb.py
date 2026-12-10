@@ -1,7 +1,8 @@
-# Don't Remove Credit @VJ_Botz
-# Subscribe YouTube Channel For Amazing Bot @Tech_VJ
-# Ask Doubt on telegram @KingVJ01
 
+
+import asyncio
+import time
+from concurrent.futures import ThreadPoolExecutor
 import pymongo
 from info import OTHER_DB_URI, DATABASE_NAME
 from pyrogram import enums
@@ -11,6 +12,14 @@ logger.setLevel(logging.ERROR)
 
 myclient = pymongo.MongoClient(OTHER_DB_URI)
 mydb = myclient[DATABASE_NAME]
+
+# SPEED FIX: get_filters() runs on EVERY group message (to look for a manual filter) and used to
+# call pymongo (blocking) straight inside `async def`, freezing the whole bot while Mongo
+# answered. Now it runs in a worker thread and the keyword list of a group is cached for 60 s;
+# add_filter / delete_filter / del_all clear the cache so changes apply immediately.
+_FILTERS_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="filtersdb")
+_FILTERS_TTL = 60
+_FILTERS_CACHE = {}
 
 
 
@@ -30,6 +39,7 @@ async def add_filter(grp_id, text, reply_text, btn, file, alert):
         mycol.update_one({'text': str(text)},  {"$set": data}, upsert=True)
     except:
         logger.exception('Some error occured!', exc_info=True)
+    _FILTERS_CACHE.pop(str(grp_id), None)
              
      
 async def find_filter(group_id, name):
@@ -51,7 +61,7 @@ async def find_filter(group_id, name):
         return None, None, None, None
 
 
-async def get_filters(group_id):
+def _get_filters_blocking(group_id):
     mycol = mydb[str(group_id)]
 
     texts = []
@@ -65,6 +75,18 @@ async def get_filters(group_id):
     return texts
 
 
+async def get_filters(group_id):
+    key = str(group_id)
+    hit = _FILTERS_CACHE.get(key)
+    if hit and time.time() - hit[0] < _FILTERS_TTL:
+        return list(hit[1])
+    texts = await asyncio.get_running_loop().run_in_executor(_FILTERS_POOL, _get_filters_blocking, group_id)
+    if len(_FILTERS_CACHE) > 2000:
+        _FILTERS_CACHE.clear()
+    _FILTERS_CACHE[key] = (time.time(), texts)
+    return list(texts)
+
+
 async def delete_filter(message, text, group_id):
     mycol = mydb[str(group_id)]
     
@@ -72,6 +94,7 @@ async def delete_filter(message, text, group_id):
     query = mycol.count_documents(myquery)
     if query == 1:
         mycol.delete_one(myquery)
+        _FILTERS_CACHE.pop(str(group_id), None)
         await message.reply_text(
             f"'`{text}`'  deleted. I'll not respond to that filter anymore.",
             quote=True,
@@ -89,6 +112,7 @@ async def del_all(message, group_id, title):
     mycol = mydb[str(group_id)]
     try:
         mycol.drop()
+        _FILTERS_CACHE.pop(str(group_id), None)
         await message.edit_text(f"All filters from {title} has been removed")
     except:
         await message.edit_text("Couldn't remove all filters from group!")
@@ -141,4 +165,3 @@ async def get_file_language_by_text(text: str, group_id: int):
         return ", ".join(lang)
 
     return lang or "Unknown"
-
