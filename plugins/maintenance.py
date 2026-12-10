@@ -6,11 +6,14 @@
 #
 # While ON:
 #   * normal users  -> "Bot is under maintenance, please wait for some time"
+#                      (PM, groups, buttons and inline - everywhere)
 #   * owner/admins  -> bot works normally, plus a "you are a beta tester" notice
+#                      (PM and groups)
 #
-# Everything here runs at group=-10, before every other handler, so no other
-# plugin (search, start, guard, premium...) ever sees a normal user's update.
+# Everything here runs at group=-10 / -9, before every other handler, so no
+# other plugin (search, start, guard, premium...) ever sees a normal user's update.
 
+import re
 import html
 import time
 import asyncio
@@ -18,14 +21,17 @@ import logging
 
 from pyrogram import Client, filters, enums
 from info import ADMINS, OWNER_ID
+from utils import temp
 from database import maintenance_db as mdb
 
 logger = logging.getLogger(__name__)
 
 # ── Config ────────────────────────────────────────────────────────────────────
-USER_REPLY_EVERY = 15        # sec  - max 1 "under maintenance" reply per user
-STAFF_NOTICE_EVERY = 1800    # sec  - beta-tester notice for owner/admins every 30 min
-GROUP_REPLY_DELETE = 8       # sec  - auto-delete the group reply
+PM_USER_REPLY_EVERY = 10       # sec  - PM: max 1 maintenance reply per user
+GROUP_USER_REPLY_EVERY = 5     # sec  - group: max 1 maintenance reply per user
+GROUP_CHAT_REPLY_EVERY = 2     # sec  - group: max 1 maintenance reply per group (avoids FloodWait)
+STAFF_NOTICE_EVERY = 600       # sec  - beta-tester notice for owner/admins every 10 min
+GROUP_REPLY_DELETE = 10        # sec  - auto-delete replies sent in groups
 
 _ADMIN_IDS = {a for a in ADMINS if isinstance(a, int)}
 if OWNER_ID:
@@ -33,7 +39,10 @@ if OWNER_ID:
 _ADMIN_NAMES = {str(a).lstrip("@").lower() for a in ADMINS if isinstance(a, str)}
 
 _last_user_reply = {}
+_last_chat_reply = {}
 _last_staff_notice = {}
+
+_CMD_RE = re.compile(r"^[/!]\w+@(\w+)", re.IGNORECASE)
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -46,14 +55,14 @@ def is_staff(user) -> bool:
     return bool(uname) and uname in _ADMIN_NAMES
 
 
-def _throttle(store: dict, uid: int, seconds: int) -> bool:
+def _throttle(store: dict, key, seconds: int) -> bool:
     """True = allowed now. False = still cooling down."""
     now = time.time()
-    if now - store.get(uid, 0) < seconds:
+    if now - store.get(key, 0) < seconds:
         return False
     if len(store) > 5000:
         store.clear()
-    store[uid] = now
+    store[key] = now
     return True
 
 
@@ -67,6 +76,28 @@ def _user_text() -> str:
     if reason:
         text += f"\n\n📝 <i>{html.escape(reason)}</i>"
     return text
+
+
+def _staff_text() -> str:
+    return (
+        "🧪 <b>Maintenance mode is ON</b>\n\n"
+        "You are a <b>beta tester</b> (owner/admin), so the bot works normally for you.\n"
+        "Normal users see <i>\"Bot is under maintenance, please wait\"</i>.\n\n"
+        "Turn it off with: <code>/maintenance off</code>"
+    )
+
+
+def _is_private(message) -> bool:
+    return message.chat.type == enums.ChatType.PRIVATE
+
+
+def _for_other_bot(text: str) -> bool:
+    """/command@SomeOtherBot -> not meant for us, stay silent."""
+    m = _CMD_RE.match(text or "")
+    if not m:
+        return False
+    mine = (getattr(temp, "U_NAME", None) or "").lower()
+    return bool(mine) and m.group(1).lower() != mine
 
 
 async def _delete_later(msg, seconds):
@@ -109,23 +140,25 @@ staff_in_maintenance = filters.create(_staff_check)
 staff_only = filters.create(_is_staff_any)
 
 
-# ── 1) Normal users: block everything ────────────────────────────────────────
+# ── 1) Normal users: block everything (PM + groups) ──────────────────────────
 @Client.on_message(filters.incoming & ~filters.service & blocked, group=-10)
 async def maintenance_block_message(client, message):
     uid = message.from_user.id
+    text = message.text or message.caption or ""
     try:
-        if message.chat.type == enums.ChatType.PRIVATE:
-            if _throttle(_last_user_reply, uid, USER_REPLY_EVERY):
+        if _is_private(message):
+            if _throttle(_last_user_reply, ("pm", uid), PM_USER_REPLY_EVERY):
                 await message.reply(_user_text(), parse_mode=enums.ParseMode.HTML, quote=True)
         else:
-            # Groups: only answer commands (plain text = searches, replying to
-            # all of them would spam the group). Reply is auto-deleted.
-            txt = message.text or message.caption or ""
-            if txt.startswith(("/", "!")) and _throttle(_last_user_reply, uid, USER_REPLY_EVERY):
-                m = await message.reply(_user_text(), parse_mode=enums.ParseMode.HTML, quote=True)
-                asyncio.create_task(_delete_later(m, GROUP_REPLY_DELETE))
+            # Group / supergroup: reply to every text message (movie names etc.),
+            # throttled per user + per group, and auto-deleted so the group stays clean.
+            if text and not _for_other_bot(text):
+                if (_throttle(_last_user_reply, ("g", message.chat.id, uid), GROUP_USER_REPLY_EVERY)
+                        and _throttle(_last_chat_reply, message.chat.id, GROUP_CHAT_REPLY_EVERY)):
+                    m = await message.reply(_user_text(), parse_mode=enums.ParseMode.HTML, quote=True)
+                    asyncio.create_task(_delete_later(m, GROUP_REPLY_DELETE))
     except Exception as e:
-        logger.warning(f"maintenance reply failed: {e}")
+        logger.error(f"maintenance reply failed: {e}", exc_info=True)
     message.stop_propagation()
 
 
@@ -155,25 +188,25 @@ async def maintenance_block_inline(client, query):
     query.stop_propagation()
 
 
-# ── 2) Owner/admins: allowed through + beta-tester notice ────────────────────
-@Client.on_message(filters.private & filters.incoming & ~filters.service & staff_in_maintenance, group=-9)
+# ── 2) Owner/admins: allowed through + beta-tester notice (PM + groups) ──────
+@Client.on_message(filters.incoming & ~filters.service & staff_in_maintenance, group=-9)
 async def maintenance_staff_notice(client, message):
-    txt = message.text or ""
-    if txt.lower().startswith("/maintenance"):
+    text = (message.text or "").lower()
+    if text.startswith(("/maintenance", "/maintain")):
         return                                   # the command already shows the status
-    if not _throttle(_last_staff_notice, message.from_user.id, STAFF_NOTICE_EVERY):
+    private = _is_private(message)
+    uid = message.from_user.id
+    # In PM: always show on /start, otherwise every STAFF_NOTICE_EVERY seconds.
+    # In groups: only every STAFF_NOTICE_EVERY seconds (and auto-deleted).
+    force = private and text.startswith("/start")
+    if not force and not _throttle(_last_staff_notice, (private, message.chat.id, uid), STAFF_NOTICE_EVERY):
         return
     try:
-        await message.reply(
-            "🧪 <b>Maintenance mode is ON</b>\n\n"
-            "You are a <b>beta tester</b> (owner/admin), so the bot works normally for you.\n"
-            "Normal users see <i>\"Bot is under maintenance, please wait\"</i>.\n\n"
-            "Turn it off with: <code>/maintenance off</code>",
-            parse_mode=enums.ParseMode.HTML,
-            quote=True,
-        )
+        m = await message.reply(_staff_text(), parse_mode=enums.ParseMode.HTML, quote=True)
+        if not private:
+            asyncio.create_task(_delete_later(m, GROUP_REPLY_DELETE))
     except Exception as e:
-        logger.warning(f"maintenance staff notice failed: {e}")
+        logger.error(f"maintenance staff notice failed: {e}", exc_info=True)
     # no stop_propagation -> the admin's real message still goes to the normal handlers
 
 
@@ -188,9 +221,10 @@ async def maintenance_command(client, message):
         await mdb.set_mode(True, reason, by=message.from_user.id)
         _last_staff_notice.clear()
         _last_user_reply.clear()
+        _last_chat_reply.clear()
         await message.reply(
             "🛠 <b>Maintenance mode: ON</b>\n\n"
-            "• Normal users: <i>Bot is under maintenance, please wait</i>\n"
+            "• Normal users (PM + groups): <i>Bot is under maintenance, please wait</i>\n"
             "• Owner/admins (beta testers): bot works normally"
             + (f"\n\n📝 Reason: <i>{html.escape(reason)}</i>" if reason else "")
             + "\n\nTurn off: <code>/maintenance off</code>",
@@ -205,10 +239,9 @@ async def maintenance_command(client, message):
         )
 
     else:
-        st = mdb.get_state()
         if not mdb._loaded:
             await mdb.ensure_loaded()
-            st = mdb.get_state()
+        st = mdb.get_state()
         if st["enabled"]:
             body = "🛠 <b>Maintenance mode: ON</b>"
             if st.get("reason"):
