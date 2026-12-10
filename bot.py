@@ -94,6 +94,8 @@ async def start():
             print("Tech VJ Imported => " + plugin_name)
     #if ON_HEROKU:
         #asyncio.create_task(ping_server())
+    # SPEED FIX: make sure user / premium lookups use an index (background, never blocks startup)
+    asyncio.create_task(db.ensure_speed_indexes())
     b_users, b_chats = await db.get_banned()
     temp.BANNED_USERS = b_users
     temp.BANNED_CHATS = b_chats
