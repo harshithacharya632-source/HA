@@ -385,7 +385,6 @@ async def bot_added_to_group_log(client, chat_member_updated):
         script.LOG_TEXT_G.format(chat.title, chat.id, total, added_by, group_link)
     )
 
-@Client.on_message(filters.command("start") & filters.incoming)
 async def _react(message):
     try:
         await message.react(emoji=random.choice(REACTIONS), big=True)
@@ -393,6 +392,7 @@ async def _react(message):
         pass
 
 
+@Client.on_message(filters.command("start") & filters.incoming)
 async def start(client, message):
     # SPEED FIX: the reaction is decoration - sent in the background so the file / verify reply does
     # not wait one extra Telegram round trip for it.
