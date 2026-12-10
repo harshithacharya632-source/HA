@@ -707,12 +707,33 @@ class Database(PremiumShareMixin):
         self.premium_login_codes = self.db.premium_login_codes
         self.premium_transfers = self.db.premium_transfers
         self._link_cache = {}
+        # SPEED FIX: has_premium_access() result per user (see there). Cleared on every premium change.
+        self._prem_cache = {}
 
         # Safety net for the daily expiry notifier: if marking a user as "notified" ever fails
         # (database full / down), remember it here so the same "premium ended" message is not
         # re-sent to the same people every 5 minutes. Cleared again when premium is renewed.
         self._reminder_sent_mem = set()
         self._expired_notified_mem = set()
+
+    async def ensure_speed_indexes(self):
+        """SPEED FIX: every user / premium / group lookup is find_one({'id': ...}). Without an index
+        on `id` MongoDB reads the WHOLE collection for each one, on every cluster, several times per
+        search / file click / verify. Creates the missing indexes once, in the background, on every
+        database cluster. Creating an index that already exists is a no-op; a full or unreachable
+        cluster is just skipped (logged). Never raises."""
+        wanted = [
+            ("users", "id"), ("uersz", "id"), ("groups", "id"),
+            ("premium_logins", "device_id"), ("premium_login_codes", "owner_id"),
+            ("pending_screenshots", "user_id"),
+        ]
+        for i, d in enumerate(self._dbs):
+            for coll, field in wanted:
+                try:
+                    await d[coll].create_index(field)
+                except Exception as e:
+                    logger.warning(f"[db] index {coll}.{field} on cluster #{i + 1} not created: {e}")
+        logger.info("[db] speed indexes checked")
 
     async def _safe_find_one(self, collection, filter_query, projection=None):
         """find_one wrapped so a transient replica-set election (no primary
@@ -894,20 +915,52 @@ class Database(PremiumShareMixin):
         user_data = await self._safe_find_one(self.users, {"id": user_id})
         return user_data
             
+    def _forget_premium(self, user_id=None):
+        """Drop cached premium answers. Called after anything that can change who is premium. All of
+        them are dropped (not only this user): accounts logged in to this user's premium (/login)
+        depend on it too, and premium changes are rare, so this costs nothing."""
+        self._prem_cache.clear()
+
     async def update_user(self, user_data):
         await self.users.update_one({"id": user_data["id"]}, {"$set": user_data}, upsert=True)
+        self._forget_premium(user_data["id"])
         # Renewed premium resets the flags -> allow the reminder / expired notice again later.
         if user_data.get("expiry_reminder_sent") is False:
             self._reminder_sent_mem.discard(user_data["id"])
         if user_data.get("expired_notified") is False:
             self._expired_notified_mem.discard(user_data["id"])
 
+    # SPEED FIX: one search / file click asked this 2-4 times, and every time it was 1-3 database
+    # round trips (own plan, then the /login link) on every cluster. The answer is now remembered for
+    # a few seconds per user: "premium" until the plan ends (at most PREMIUM_CACHE_YES s), "not
+    # premium" for PREMIUM_CACHE_NO s. Any premium change (purchase, trial, transfer, login, logout,
+    # admin add/remove via update_user) clears it at once, so a new buyer is premium immediately.
+    PREMIUM_CACHE_YES = 60
+    PREMIUM_CACHE_NO = 20
+
     async def has_premium_access(self, user_id):
+        try:
+            key = int(user_id)
+        except (TypeError, ValueError):
+            key = user_id
+        hit = self._prem_cache.get(key)
+        if hit and time.monotonic() < hit[0]:
+            return hit[1]
+        result, ttl = await self._premium_lookup(user_id)
+        if len(self._prem_cache) > 20000:
+            self._prem_cache.clear()
+        self._prem_cache[key] = (time.monotonic() + ttl, result)
+        return result
+
+    async def _premium_lookup(self, user_id):
+        """-> (is_premium, how many seconds this answer may be reused)"""
         user_data = await self.get_user(user_id)
         if user_data:
             expiry_time = user_data.get("expiry_time")
-            if isinstance(expiry_time, datetime.datetime) and datetime.datetime.now() <= expiry_time:
-                return True
+            now = datetime.datetime.now()
+            if isinstance(expiry_time, datetime.datetime) and now <= expiry_time:
+                left = (expiry_time - now).total_seconds()
+                return True, max(0.0, min(self.PREMIUM_CACHE_YES, left))
             if expiry_time is not None:
                 try:
                     await self.users.update_one({"id": user_id}, {"$set": {"expiry_time": None}})
@@ -916,7 +969,8 @@ class Database(PremiumShareMixin):
                     logger.warning(f"[premium] could not mark premium ended for {user_id}: {e}")
         # Not premium on their own (no plan, free trial over, or plan ended): maybe this account
         # is logged in (/login) to somebody else's premium, which counts while that one is active.
-        return await self._has_linked_premium(user_id)
+        linked = await self._has_linked_premium(user_id)
+        return linked, (self.PREMIUM_CACHE_YES if linked else self.PREMIUM_CACHE_NO)
     
     async def check_remaining_uasge(self, userid):
         user_id = userid
@@ -943,6 +997,7 @@ class Database(PremiumShareMixin):
         expiry_time = datetime.datetime.now() + datetime.timedelta(seconds=seconds)
         user_data = {"id": user_id, "expiry_time": expiry_time, "has_free_trial": True}
         await self.users.update_one({"id": user_id}, {"$set": user_data}, upsert=True)
+        self._forget_premium(user_id)
     
     
     async def all_premium_users(self):
@@ -966,6 +1021,7 @@ class Database(PremiumShareMixin):
             new_expiry = old_expiry + datetime.timedelta(days=days)
             await self.users.update_one({"id": uid}, {"$set": {"expiry_time": new_expiry}})
             extended_ids.append(uid)
+        self._forget_premium()
         return extended_ids
 
     async def get_all_premium_users(self):
