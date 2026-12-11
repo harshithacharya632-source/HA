@@ -8,6 +8,7 @@ import motor.motor_asyncio
 from pymongo import MongoClient
 from database.extra_dbs import extra_db_uris
 from database.premium_share_db import PremiumShareMixin
+from database.swr_cache import refresh_in_background
 from info import DATABASE_NAME, USER_DB_URI, OTHER_DB_URI, PREMIUM_DB_URI, CUSTOM_FILE_CAPTION, IMDB, IMDB_TEMPLATE, MELCOW_NEW_USERS, BUTTON_MODE, SPELL_CHECK_REPLY, PROTECT_CONTENT, AUTO_DELETE, MAX_BTN, AUTO_FFILTER, SHORTLINK_API, SHORTLINK_URL, SHORTLINK_MODE, TUTORIAL, IS_TUTORIAL
 import time
 import datetime
@@ -20,6 +21,8 @@ my_client = MongoClient(
     connectTimeoutMS=15000,
     retryReads=True,
     retryWrites=True,
+    maxIdleTimeMS=120000,             # idle connections are replaced by fresh ones in the background
+    minPoolSize=1,
 )
 mydb = my_client["referal_user"]
 
@@ -664,6 +667,8 @@ class Database(PremiumShareMixin):
             retryReads=True,
             retryWrites=True,
             maxPoolSize=50,
+            maxIdleTimeMS=120000,     # idle connections are replaced by fresh ones in the background,
+            minPoolSize=1,            # so a search after a quiet period never meets a dead connection
         )
         # Every database cluster, in order: DATABASE_URI, then PREMIUM_DB_URI / DB2_URI / DB3_URI ...
         self.cluster_uris = _cluster_uris(uri, premium_uri)
@@ -676,6 +681,8 @@ class Database(PremiumShareMixin):
                 retryReads=True,
                 retryWrites=True,
                 maxPoolSize=20,
+                maxIdleTimeMS=120000,
+                minPoolSize=1,
             ) for u in self.cluster_uris[1:]
         ]
         self._dbs = [c[database_name] for c in self._clients]
@@ -935,8 +942,15 @@ class Database(PremiumShareMixin):
     # a few seconds per user: "premium" until the plan ends (at most PREMIUM_CACHE_YES s), "not
     # premium" for PREMIUM_CACHE_NO s. Any premium change (purchase, trial, transfer, login, logout,
     # admin add/remove via update_user) clears it at once, so a new buyer is premium immediately.
-    PREMIUM_CACHE_YES = 60
-    PREMIUM_CACHE_NO = 20
+    #
+    # QUIET-REFRESH (new): once an answer is older than that, it is STILL used at once and checked
+    # again in the background (see refresh_in_background), so no user waits for the database just
+    # because nobody searched for a while. A "premium" answer is never used past the end of the plan,
+    # and a /login-linked answer never past PREMIUM_CACHE_LINKED seconds.
+    PREMIUM_CACHE_YES = 600
+    PREMIUM_CACHE_NO = 60
+    PREMIUM_CACHE_LINKED = 60
+    PREMIUM_STALE_NO = 86400     # an old "not premium" answer may be used (while refreshing) for a day
 
     async def has_premium_access(self, user_id):
         try:
@@ -944,23 +958,44 @@ class Database(PremiumShareMixin):
         except (TypeError, ValueError):
             key = user_id
         hit = self._prem_cache.get(key)
-        if hit and time.monotonic() < hit[0]:
-            return hit[1]
-        result, ttl = await self._premium_lookup(user_id)
+        now = time.monotonic()
+        if hit:
+            if now < hit[0]:
+                return hit[1]
+            if now < hit[2]:
+                # out of date but still safe to use: answer now, check again quietly
+                self._refresh_premium(key, user_id, hit)
+                return hit[1]
+        result, ttl, usable = await self._premium_lookup(user_id)
         if len(self._prem_cache) > 20000:
             self._prem_cache.clear()
-        self._prem_cache[key] = (time.monotonic() + ttl, result)
+        t = time.monotonic()
+        self._prem_cache[key] = (t + ttl, result, t + usable)
         return result
 
+    def _refresh_premium(self, key, user_id, before):
+        def _store(res):
+            # only if a premium change (which clears the cache) did not happen meanwhile
+            if self._prem_cache.get(key) is before:
+                result, ttl, usable = res
+                t = time.monotonic()
+                if before[1] and not result and t < before[2]:
+                    # was premium and the plan has not ended: a "no" here is most likely a database
+                    # hiccup (real removals clear the cache), so keep "yes" and ask again next time
+                    return
+                self._prem_cache[key] = (t + ttl, result, t + usable)
+        refresh_in_background(("premium", key), lambda: self._premium_lookup(user_id), _store)
+
     async def _premium_lookup(self, user_id):
-        """-> (is_premium, how many seconds this answer may be reused)"""
+        """-> (is_premium, seconds the answer counts as fresh, seconds it may still be used while
+        it is being refreshed in the background)"""
         user_data = await self.get_user(user_id)
         if user_data:
             expiry_time = user_data.get("expiry_time")
             now = datetime.datetime.now()
             if isinstance(expiry_time, datetime.datetime) and now <= expiry_time:
                 left = (expiry_time - now).total_seconds()
-                return True, max(0.0, min(self.PREMIUM_CACHE_YES, left))
+                return True, max(0.0, min(self.PREMIUM_CACHE_YES, left)), max(0.0, left)
             if expiry_time is not None:
                 try:
                     await self.users.update_one({"id": user_id}, {"$set": {"expiry_time": None}})
@@ -970,7 +1005,9 @@ class Database(PremiumShareMixin):
         # Not premium on their own (no plan, free trial over, or plan ended): maybe this account
         # is logged in (/login) to somebody else's premium, which counts while that one is active.
         linked = await self._has_linked_premium(user_id)
-        return linked, (self.PREMIUM_CACHE_YES if linked else self.PREMIUM_CACHE_NO)
+        if linked:
+            return True, self.PREMIUM_CACHE_LINKED, self.PREMIUM_CACHE_LINKED
+        return False, self.PREMIUM_CACHE_NO, self.PREMIUM_STALE_NO
     
     async def check_remaining_uasge(self, userid):
         user_id = userid
