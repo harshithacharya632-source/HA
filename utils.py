@@ -662,8 +662,9 @@ async def get_verify_shorted_link(link, url, api):
 
     params = {"api": API, "url": quote(link)}
     try:
-        # 6 s limit: aiohttp's default is 5 MINUTES, so a slow shortener API used to freeze the verify step
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6)) as session:
+        # 3 s limit (was 6): aiohttp's default is 5 MINUTES, so a slow shortener API used to freeze the verify step.
+        # After 3 s the verify link falls back to the Goflix own pages (see get_token) instead of making the user wait.
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3)) as session:
             async with session.get(api_url, params=params) as response:
                 if response.status == 200:
                     result = await response.json()
@@ -820,18 +821,23 @@ async def get_token(bot, userid, link, pending_data=None):
         return str(shortened_verify_url)
 
 
+async def _persist_verified(uid, day):
+    try:
+        await db.set_verified(uid, day)
+    except Exception as e:
+        logger.warning(f"[VERIFY] Failed to persist verification to DB for {uid}: {e}")
+
+
 async def verify_user(bot, userid, token):
     user = _Uid(await _register_user(bot, userid))
     TOKENS[user.id] = {token: True}
     tz = pytz.timezone('Asia/Kolkata')
     today = date.today()
     VERIFIED[user.id] = str(today)
-    # Persist to DB too, so verification survives a bot restart/redeploy —
-    # the in-memory VERIFIED dict alone is wiped whenever the process restarts.
-    try:
-        await db.set_verified(user.id, str(today))
-    except Exception as e:
-        logger.warning(f"[VERIFY] Failed to persist verification to DB for {user.id}: {e}")
+    # SPEED FIX: the user is marked verified in memory at once (check_verification answers from memory
+    # first). Saving it to the database - so it survives a restart - no longer makes the user wait: it
+    # runs in the background, the file is delivered right away.
+    run_in_background(_persist_verified(user.id, str(today)))
     return PENDING.pop(user.id, None)
 
 
