@@ -16,7 +16,7 @@ from login_identity import shown_mention
 FILE_DELETE_SECONDS = FILE_DELETE_MINUTES * 60
 
 # SPEED FIX: auto-delete timers run in the background (see utils.expire_later).
-from utils import run_in_background, expire_later
+from utils import run_in_background, expire_later, _KNOWN_USERS
 _DELETED_AGAIN_TXT = "<b>✅ ʏᴏᴜʀ ᴍᴇssᴀɢᴇ ɪs sᴜᴄᴄᴇssғᴜʟʟʏ ᴅᴇʟᴇᴛᴇᴅ ɪғ ʏᴏᴜ ᴡᴀɴᴛ ᴀɢᴀɪɴ ᴛʜᴇɴ ᴄʟɪᴄᴋ ᴏɴ ʙᴇʟᴏᴡ ʙᴜᴛᴛᴏɴ</b>"
 _DELETED_TXT = "<b>✅ ʏᴏᴜʀ ᴍᴇssᴀɢᴇ ɪs sᴜᴄᴄᴇssғᴜʟʟʏ ᴅᴇʟᴇᴛᴇᴅ</b>"
 from plan_pricing import active_offer_id, any_offer, user_pricing, format_user_plan_rates, new_offer_id
@@ -31,7 +31,7 @@ from database.users_chats_db import db
 from database.guard_db import reset_warns, remove_ban_log, get_settings as guard_get_settings
 from TechVJ.util.file_properties import get_name, get_hash, get_media_file_size
 from database.ia_filterdb import col, sec_col, get_file_details, unpack_new_file_id, get_bad_files
-from database.ia_filterdb import col, sec_col, get_file_details, unpack_new_file_id, get_bad_files, get_search_results, delete_file_docs, drop_all_files
+from database.ia_filterdb import col, sec_col, get_file_details, warm_file_details, unpack_new_file_id, get_bad_files, get_search_results, delete_file_docs, drop_all_files
 from plugins.pm_filter import auto_filter
 from plugins.next_episode import prepare_episode_button
 logger = logging.getLogger(__name__)
@@ -246,6 +246,27 @@ def format_expiry_time(dt: datetime.datetime) -> str:
     ampm = dt.strftime("%p")
     return f"{date_part} {hour}:{minute} {ampm}"
 
+async def _send_delete_notice(msg, file_id):
+    """SPEED FIX: the "this file will be deleted" notice used to be sent (and awaited) before the handler
+    finished. It now runs in the background right after the file is sent. The auto-delete timer is
+    ALWAYS started, even if the notice itself fails to send."""
+    k = None
+    try:
+        k = await msg.reply(text=f"<blockquote><b><u>❗️❗️❗️IMPORTANT❗️️❗️❗️</u></b>\n\nᴛʜɪs ᴍᴇssᴀɢᴇ ᴡɪʟʟ ʙᴇ ᴅᴇʟᴇᴛᴇᴅ ɪɴ <b><u>{FILE_DELETE_MINUTES} mins</u> 🫥 <i></b>(ᴅᴜᴇ ᴛᴏ ᴄᴏᴘʏʀɪɢʜᴛ ɪssᴜᴇs)</i>.\n\n<b><i>ᴘʟᴇᴀsᴇ ғᴏʀᴡᴀʀᴅ ᴛʜɪs ᴍᴇssᴀɢᴇ ᴛᴏ ʏᴏᴜʀ sᴀᴠᴇᴅ ᴍᴇssᴀɢᴇs ᴏʀ ᴀɴʏ ᴘʀɪᴠᴀᴛᴇ ᴄʜᴀᴛ.</i></b></blockquote>")
+    except Exception as e:
+        logger.warning(f"[delivery] delete notice failed: {e}")
+    btn = [[InlineKeyboardButton("✅ ɢᴇᴛ ғɪʟᴇ ᴀɢᴀɪɴ ✅", callback_data=f'del#{file_id}')]]
+    expire_later(FILE_DELETE_SECONDS, [msg], k, _DELETED_AGAIN_TXT, InlineKeyboardMarkup(btn))
+
+
+async def _bg_log(client, chat_id, text):
+    """Log-channel messages are decoration for the admin - never make the user wait for them."""
+    try:
+        await client.send_message(chat_id, text)
+    except Exception as e:
+        logger.warning(f"[log] could not post to the log channel: {e}")
+
+
 async def deliver_resolved_file(client, chat_id, pre, file_id, from_next=False):
     """Directly deliver an already-resolved (pre, file_id) to chat_id, with
     no further deep-link round trip. Used to auto-resume a file right after
@@ -294,9 +315,7 @@ async def deliver_resolved_file(client, chat_id, pre, file_id, from_next=False):
         await client.send_message(chat_id, "❌ <b>File is no longer available.</b> The source file may have been deleted from the database channel.")
         return
 
-    btn = [[InlineKeyboardButton("✅ ɢᴇᴛ ғɪʟᴇ ᴀɢᴀɪɴ ✅", callback_data=f'del#{file_id}')]]
-    k = await msg.reply(text=f"<blockquote><b><u>❗️❗️❗️IMPORTANT❗️️❗️❗️</u></b>\n\nᴛʜɪs ᴍᴇssᴀɢᴇ ᴡɪʟʟ ʙᴇ ᴅᴇʟᴇᴛᴇᴅ ɪɴ <b><u>{FILE_DELETE_MINUTES} mins</u> 🫥 <i></b>(ᴅᴜᴇ ᴛᴏ ᴄᴏᴘʏʀɪɢʜᴛ ɪssᴜᴇs)</i>.\n\n<b><i>ᴘʟᴇᴀsᴇ ғᴏʀᴡᴀʀᴅ ᴛʜɪs ᴍᴇssᴀɢᴇ ᴛᴏ ʏᴏᴜʀ sᴀᴠᴇᴅ ᴍᴇssᴀɢᴇs ᴏʀ ᴀɴʏ ᴘʀɪᴠᴀᴛᴇ ᴄʜᴀᴛ.</i></b></blockquote>")
-    expire_later(FILE_DELETE_SECONDS, [msg], k, _DELETED_AGAIN_TXT, InlineKeyboardMarkup(btn))
+    run_in_background(_send_delete_notice(msg, file_id))
 
 
 BATCH_FILES = {}
@@ -322,11 +341,10 @@ async def build_stream_reply_markup(user_id, file_id, from_next=False):
                 callback_data=f'extract_data:{file_id}'
             )]
         ]
-    # Series episodes get a "Next Episode" button and are saved as the user's
-    # last watched episode (movies: returns None, nothing changes).
-    next_row = await prepare_episode_button(user_id, file_id, from_next=from_next)
-    if next_row:
-        button.append(next_row)
+    # Series episodes are saved as the user's last watched episode and get their "Next Episode" card.
+    # SPEED FIX: prepare_episode_button() only does that bookkeeping and ALWAYS returns None, but awaiting
+    # it cost a file lookup + a database write BEFORE the file could be sent. It now runs in the background.
+    run_in_background(prepare_episode_button(user_id, file_id, from_next=from_next))
     return InlineKeyboardMarkup(button) if button else None
 
 @Client.on_chat_member_updated(filters.group)
@@ -419,9 +437,15 @@ async def start(client, message):
             await client.send_message(LOG_CHANNEL, script.LOG_TEXT_G.format(message.chat.title, message.chat.id, total, "Unknown", fallback_link))       
             await db.add_chat(message.chat.id, message.chat.title)
         return 
-    if not await db.is_user_exist(message.from_user.id):
-        await db.add_user(message.from_user.id, message.from_user.first_name)
-        await client.send_message(LOG_CHANNEL, script.LOG_TEXT_P.format(message.from_user.id, message.from_user.mention))
+    # SPEED FIX: a database round trip on EVERY /start (every file link). A user seen once is remembered in
+    # memory, and the log-channel post for a brand-new user runs in the background.
+    if message.from_user.id not in _KNOWN_USERS:
+        if not await db.is_user_exist(message.from_user.id):
+            await db.add_user(message.from_user.id, message.from_user.first_name)
+            run_in_background(_bg_log(client, LOG_CHANNEL, script.LOG_TEXT_P.format(message.from_user.id, message.from_user.mention)))
+        if len(_KNOWN_USERS) > 200000:
+            _KNOWN_USERS.clear()
+        _KNOWN_USERS.add(message.from_user.id)
     if len(message.command) != 2:
         if PREMIUM_AND_REFERAL_MODE == True:
             buttons = [[
@@ -827,19 +851,22 @@ async def start(client, message):
             text = "<b>ʜᴇʏ {} 👋,\n\nʏᴏᴜ ʜᴀᴠᴇ ᴄᴏᴍᴘʟᴇᴛᴇᴅ ᴛʜᴇ ᴠᴇʀɪꜰɪᴄᴀᴛɪᴏɴ...\n\nɴᴏᴡ ʏᴏᴜ ʜᴀᴠᴇ ᴜɴʟɪᴍɪᴛᴇᴅ ᴀᴄᴄᴇss ᴛɪʟʟ ᴛᴏᴅᴀʏ ɴᴏᴡ ᴇɴᴊᴏʏ\n\n</b>"
             if PREMIUM_AND_REFERAL_MODE == True:
                 text += "<b>ɪғ ʏᴏᴜ ᴡᴀɴᴛ ᴅɪʀᴇᴄᴛ ғɪʟᴇꜱ ᴡɪᴛʜᴏᴜᴛ ᴀɴʏ ᴠᴇʀɪғɪᴄᴀᴛɪᴏɴꜱ ᴛʜᴇɴ ʙᴜʏ ʙᴏᴛ ꜱᴜʙꜱᴄʀɪᴘᴛɪᴏɴ ☺️\n\n💶 ꜱᴇɴᴅ /plan ᴛᴏ ʙᴜʏ ꜱᴜʙꜱᴄʀɪᴘᴛɪᴏɴ</b>"           
-            await message.reply_text(text=text.format(message.from_user.mention), protect_content=True)
-            try:
-                await client.send_message(
-                    LOG_CHANNEL,
-                    f"<b>✅ Verification Completed</b>\n\n👤 User: {message.from_user.mention}\n🆔 ID: <code>{message.from_user.id}</code>"
-                )
-            except Exception as e:
-                logger.error(f"Failed to log verification completion for {userid}: {e}")
+            # SPEED FIX (verification -> file): the order used to be welcome message, log-channel post,
+            # database save, THEN the file - three waits in a row. Now the user is verified first (the
+            # database save runs in the background), the file lookup starts while the welcome message is
+            # being sent, and the log-channel post runs in the background. The file follows the welcome at once.
             resume_data = None
             try:
                 resume_data = await verify_user(client, userid, token)
             except Exception as e:
                 logger.error(f"verify_user failed for user {userid}: {e}")
+            if resume_data and "_" in resume_data and resume_data.split("_", 1)[0] in ("file", "filep"):
+                run_in_background(warm_file_details(resume_data.split("_", 1)[1]))
+            await message.reply_text(text=text.format(message.from_user.mention), protect_content=True)
+            run_in_background(_bg_log(
+                client, LOG_CHANNEL,
+                f"<b>✅ Verification Completed</b>\n\n👤 User: {message.from_user.mention}\n🆔 ID: <code>{message.from_user.id}</code>"
+            ))
             if resume_data:
                 try:
                     r_pre, r_file_id = resume_data.split('_', 1)
@@ -1065,10 +1092,8 @@ async def start(client, message):
     except MediaEmpty:
         await message.reply("❌ <b>File is no longer available.</b> The source file may have been deleted from the database channel.")
         return
-    btn = [[InlineKeyboardButton("✅ ɢᴇᴛ ғɪʟᴇ ᴀɢᴀɪɴ ✅", callback_data=f'del#{file_id}')]]
-    k = await msg.reply(text=f"<blockquote><b><u>❗️❗️❗️IMPORTANT❗️️❗️❗️</u></b>\n\nᴛʜɪs ᴍᴇssᴀɢᴇ ᴡɪʟʟ ʙᴇ ᴅᴇʟᴇᴛᴇᴅ ɪɴ <b><u>{FILE_DELETE_MINUTES} mins</u> 🫥 <i></b>(ᴅᴜᴇ ᴛᴏ ᴄᴏᴘʏʀɪɢʜᴛ ɪssᴜᴇs)</i>.\n\n<b><i>ᴘʟᴇᴀsᴇ ғᴏʀᴡᴀʀᴅ ᴛʜɪs ᴍᴇssᴀɢᴇ ᴛᴏ ʏᴏᴜʀ sᴀᴠᴇᴅ ᴍᴇssᴀɢᴇs ᴏʀ ᴀɴʏ ᴘʀɪᴠᴀᴛᴇ ᴄʜᴀᴛ.</i></b></blockquote>")
-    expire_later(FILE_DELETE_SECONDS, [msg], k, _DELETED_AGAIN_TXT, InlineKeyboardMarkup(btn))
-    return   
+    run_in_background(_send_delete_notice(msg, file_id))
+    return
 
 @Client.on_callback_query(filters.regex(r"^gfnext#"))
 async def getfile_next(client, callback_query):
