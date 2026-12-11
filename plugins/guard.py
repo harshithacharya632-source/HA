@@ -7,6 +7,7 @@ from pyrogram.types import (
     Message, InlineKeyboardMarkup, InlineKeyboardButton, ChatPermissions
 )
 from pyrogram.enums import ChatMemberStatus, ChatMembersFilter
+from database.swr_cache import refresh_in_background
 from database.guard_db import (
     get_settings, update_settings,
     get_warns, add_warn, reset_warns,
@@ -86,21 +87,47 @@ _NOT_ADMIN_SEEN = {}
 _NOT_ADMIN_TTL = 120
 
 
+# QUIET-REFRESH: this runs BEFORE the search on every group message. After the 60 s / 120 s above the
+# first message used to wait for a Telegram round trip. Now an older answer (up to 1 hour old) is
+# used at once and Telegram is asked in the background. A user who was demoted is guarded again
+# from the next message on; a Telegram error never changes the old answer.
+_ADMIN_STALE_MAX = 3600
+
+
+def _remember_admin(key, ok):
+    cache, other = (_ADMIN_SEEN, _NOT_ADMIN_SEEN) if ok else (_NOT_ADMIN_SEEN, _ADMIN_SEEN)
+    if len(cache) > 20000:
+        cache.clear()
+    cache[key] = time.time()
+    other.pop(key, None)
+
+
+async def _admin_lookup(client, chat_id, user_id):
+    m = await client.get_chat_member(chat_id, user_id)      # raises on error -> old answer is kept
+    return m.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
+
+
 async def is_admin_cached(client, chat_id, user_id):
-    seen = _ADMIN_SEEN.get((chat_id, user_id))
-    if seen and time.time() - seen < 60:
+    if user_id in (1087968824, 136817688):                  # anonymous admin / channel sender
+        return True
+    key = (chat_id, user_id)
+    now = time.time()
+    seen_yes = _ADMIN_SEEN.get(key)
+    if seen_yes and now - seen_yes < 60:
         return True
     # SPEED FIX: normal members were asked about on EVERY message (only admins were remembered),
     # so each search in a guarded group waited for a get_chat_member round trip first. Non-admins
     # are now remembered for 2 minutes too (a newly promoted admin is recognised within 2 minutes).
-    seen = _NOT_ADMIN_SEEN.get((chat_id, user_id))
-    if seen and time.time() - seen < _NOT_ADMIN_TTL:
+    seen_no = _NOT_ADMIN_SEEN.get(key)
+    if seen_no and now - seen_no < _NOT_ADMIN_TTL:
         return False
+    old = seen_yes or seen_no
+    if old and now - old < _ADMIN_STALE_MAX:
+        refresh_in_background(("admin", key), lambda: _admin_lookup(client, chat_id, user_id),
+                              lambda ok: _remember_admin(key, ok))
+        return bool(seen_yes)
     ok = await is_admin(client, chat_id, user_id)
-    cache = _ADMIN_SEEN if ok else _NOT_ADMIN_SEEN
-    if len(cache) > 20000:
-        cache.clear()
-    cache[(chat_id, user_id)] = time.time()
+    _remember_admin(key, ok)
     return ok
 
 
