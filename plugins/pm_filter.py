@@ -54,21 +54,64 @@ BUTTONS1 = {}
 BUTTONS2 = {}
 SPELL_CHECK = {}
 
+# The premium badge needs a premium check (+ a name lookup) = database round trips. The user's
+# "Searching..." message must NEVER wait long for them: after this many seconds the plain text is
+# sent at once, and the lookup keeps running in the background (so it is cached for the result).
+SEARCHING_TEXT_WAIT = 0.4
+
+
+def _loop_now():
+    # NOTE: this file does `from datetime import time`, so the time module is not available here.
+    return asyncio.get_event_loop().time()
+
+
+def _log_slow_start(message, t_start, where):
+    """Log it when a user waited before 'Searching...' appeared. That wait is NOT part of the
+    '... seconds' shown under the result (that timer starts later)."""
+    try:
+        import time as _time
+        inside = _loop_now() - t_start                           # time spent in our own steps
+        total = _time.time() - message.date.timestamp()          # since the user pressed send
+        if inside > 0.5 or total > 3:
+            logging.warning(
+                f"[slow-start] {where}: {inside:.2f}s in the bot before 'Searching' was sent; "
+                f"{total:.1f}s since the message was sent (difference = time before it reached the handler)"
+            )
+    except Exception:
+        pass
+
+
 async def build_searching_text(message):
     """Searching... placeholder text, with an extra-attention premium badge
     on top when the searcher is a premium user."""
-    if PREMIUM_AND_REFERAL_MODE and message.from_user and await is_premium_user(message.from_user.id):
-        return (
-            f"👑 <b>PREMIUM USER SEARCH</b> 👑\n"
-            f"⭐ {await shown_mention(message.from_user)} ⭐\n\n"
-            f"<b><i>Searching For {message.text} 🔍</i></b>"
-        )
-    return f"<b><i>Searching For {message.text} 🔍</i></b>"
+    plain = f"<b><i>Searching For {message.text} 🔍</i></b>"
+    if not (PREMIUM_AND_REFERAL_MODE and message.from_user):
+        return plain
+
+    async def _with_badge():
+        if await is_premium_user(message.from_user.id):
+            return (
+                f"👑 <b>PREMIUM USER SEARCH</b> 👑\n"
+                f"⭐ {await shown_mention(message.from_user)} ⭐\n\n"
+                f"<b><i>Searching For {message.text} 🔍</i></b>"
+            )
+        return plain
+
+    task = asyncio.ensure_future(_with_badge())
+    done, _ = await asyncio.wait({task}, timeout=SEARCHING_TEXT_WAIT)
+    if task in done:
+        if task.cancelled() or task.exception() is not None:
+            return plain
+        return task.result()
+    # too slow: do not make the user wait. The task keeps running and fills the caches.
+    task.add_done_callback(lambda t: t.cancelled() or t.exception())
+    return plain
 
 @Client.on_message(filters.group & filters.text & filters.incoming)
 async def give_filter(client, message):
     if message.text and message.text.startswith("/"):
         return
+    _t_start = _loop_now()
     try:
         from database.guard_db import get_settings as guard_get_settings
         guard_s = await guard_get_settings(message.chat.id)
@@ -100,6 +143,7 @@ async def give_filter(client, message):
                 if settings['auto_ffilter']:
                     ai_search = True
                     reply_msg = await message.reply_text(await build_searching_text(message))
+                    _log_slow_start(message, _t_start, "group search")
                     try:
                         await auto_filter(client, message.text, message, reply_msg, ai_search)
                     except Exception as e:
@@ -115,6 +159,7 @@ async def give_filter(client, message):
                 if settings['auto_ffilter']:
                     ai_search = True
                     reply_msg = await message.reply_text(await build_searching_text(message))
+                    _log_slow_start(message, _t_start, "group search")
                     try:
                         await auto_filter(client, message.text, message, reply_msg, ai_search)
                     except Exception as e:
@@ -133,6 +178,7 @@ async def give_filter(client, message):
 
 @Client.on_message(filters.private & filters.text & filters.incoming)
 async def pm_text(bot, message):
+    _t_start = _loop_now()
     try:
         from database.guard_db import get_pending_chats
         pending = await get_pending_chats(message.from_user.id)
@@ -158,6 +204,7 @@ async def pm_text(bot, message):
     if pm_search_allowed:
         ai_search = True
         reply_msg = await bot.send_message(message.from_user.id, await build_searching_text(message), reply_to_message_id=message.id)
+        _log_slow_start(message, _t_start, "private search")
         try:
             await auto_filter(bot, content, message, reply_msg, ai_search)
         except Exception as e:
