@@ -11,6 +11,7 @@ from Script import script
 from datetime import datetime, date
 from typing import List
 from database.users_chats_db import db
+from database.swr_cache import refresh_in_background
 from database.join_reqs import JoinReqs
 from bs4 import BeautifulSoup
 from shortzy import Shortzy
@@ -107,6 +108,24 @@ class temp(object):
 # A user who has NOT joined is checked on every message, exactly as before.
 _FSUB_CHAT_TTL = 3600
 _FSUB_JOINED_TTL = 300
+# QUIET-REFRESH: after _FSUB_JOINED_TTL a user who was seen as a member is NOT asked again while the
+# user waits (that was a Telegram round trip exactly 5 minutes after the last search, on the search
+# path and on the file-click path). The answer is used at once and re-checked in the background; a
+# user who has left the channel is stopped from the next message on. Used for at most this long:
+_FSUB_STALE_MAX = 3600
+
+
+async def _recheck_member(bot, key, channel_id, user_id):
+    try:
+        data = await bot.get_chat_member(channel_id, user_id)
+        if data.status == enums.ChatMemberStatus.BANNED:
+            _FSUB_JOINED.pop(key, None)
+        else:
+            _FSUB_JOINED[key] = time.time()
+    except UserNotParticipant:
+        _FSUB_JOINED.pop(key, None)
+    except Exception:
+        pass            # Telegram hiccup: keep the old answer, ask again next time
 _FSUB_CHAT = {}      # channel id -> (time, title, invite_link)
 _FSUB_JOINED = {}    # (user id, channel id) -> time
 
@@ -118,6 +137,11 @@ async def pub_is_subscribed(bot, query, channel):
         cid = int(id)
         seen = _FSUB_JOINED.get((user_id, cid))
         if seen and time.time() - seen < _FSUB_JOINED_TTL:
+            continue
+        if seen and time.time() - seen < _FSUB_STALE_MAX:
+            refresh_in_background(("fsub", user_id, cid),
+                                  lambda b=bot, i=id, c=cid, u=user_id: _recheck_member(b, (u, c), i, u),
+                                  lambda _: None)
             continue
         info = _FSUB_CHAT.get(cid)
         if not info or time.time() - info[0] >= _FSUB_CHAT_TTL:
@@ -144,6 +168,11 @@ async def is_subscribed(bot, query):
     key = (uid, "AUTH", AUTH_CHANNEL)
     seen = _FSUB_JOINED.get(key)
     if seen and time.time() - seen < _FSUB_JOINED_TTL:
+        return True
+    if seen and time.time() - seen < _FSUB_STALE_MAX:
+        refresh_in_background(("fsub", uid, "AUTH"),
+                              lambda b=bot, u=uid, k=key: _recheck_member(b, k, AUTH_CHANNEL, u),
+                              lambda _: None)
         return True
     try:
         user_data = await bot.get_chat_member(AUTH_CHANNEL, uid)
@@ -303,10 +332,20 @@ SETTINGS_TTL = 20
 _SETTINGS_CACHE = {}
 
 
+def _refresh_settings(key, group_id, before):
+    def _store(settings):
+        # only if save_group_settings() did not clear this entry while we were loading
+        if _SETTINGS_CACHE.get(key) is before:
+            _SETTINGS_CACHE[key] = (time.time(), settings)
+    refresh_in_background(("settings", key), lambda: db.get_settings(group_id), _store)
+
+
 async def get_settings(group_id):
     key = int(group_id)
     hit = _SETTINGS_CACHE.get(key)
-    if hit and time.time() - hit[0] < SETTINGS_TTL:
+    if hit:
+        if time.time() - hit[0] >= SETTINGS_TTL:
+            _refresh_settings(key, group_id, hit)    # out of date: use it now, refresh quietly
         return _copy.deepcopy(hit[1])
     settings = await db.get_settings(group_id)
     if len(_SETTINGS_CACHE) > 3000:
