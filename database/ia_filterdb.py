@@ -621,26 +621,70 @@ async def get_bad_files(query, file_type=None, use_filter=False):
 
     return files, total_results
 
-async def get_file_details(query):
-    def _lookup():
-        for collection in file_cols:
-            try:
-                doc = collection.find_one({'file_id': query})
-            except Exception as e:
-                if not _is_extra(collection):
-                    raise
-                print(f"[files] lookup skipped on {collection.full_name}: {e}")
-                continue
-            if doc:
-                return doc
+# SPEED FIX (file delivery): get_file_details() ran for EVERY file click, every /start file link, every
+# "Get File Again" and again inside the Next-Episode bookkeeping - each time asking the file databases
+# ONE AFTER ANOTHER (a file stored in DB3 cost three network round trips) and never remembering the answer.
+#   * a found file is remembered for _FILE_CACHE_TTL seconds (a file that is NOT found is never cached,
+#     so a freshly indexed file works at once)
+#   * all file databases are asked at the same time; the oldest database's answer still wins
+#   * warm_file_details() lets a caller start the lookup early (while the user's Telegram is still
+#     opening the bot chat) so the real /start finds the answer already in memory
+_FILE_CACHE = {}              # file_id -> (expires_at, document)
+_FILE_CACHE_TTL = 120
+_FILE_CACHE_MAX = 5000
+
+
+def _lookup_one(collection, query):
+    try:
+        return collection.find_one({'file_id': query})
+    except Exception as e:
+        if not _is_extra(collection):
+            raise
+        print(f"[files] lookup skipped on {collection.full_name}: {e}")
         return None
-    return await asyncio.get_running_loop().run_in_executor(DB_EXECUTOR, _lookup)
+
+
+async def get_file_details(query):
+    now = time.monotonic()
+    hit = _FILE_CACHE.get(query)
+    if hit and hit[0] > now:
+        return dict(hit[1])
+    loop = asyncio.get_running_loop()
+    if len(file_cols) == 1:
+        doc = await loop.run_in_executor(DB_EXECUTOR, _lookup_one, file_cols[0], query)
+    else:
+        results = await asyncio.gather(
+            *[loop.run_in_executor(DB_EXECUTOR, _lookup_one, c, query) for c in file_cols],
+            return_exceptions=True
+        )
+        doc = None
+        for r in results:            # oldest database first - same order as before
+            if isinstance(r, BaseException):
+                raise r              # a main database failed (extra databases never raise)
+            if r:
+                doc = r
+                break
+    if doc:
+        if len(_FILE_CACHE) >= _FILE_CACHE_MAX:
+            _FILE_CACHE.clear()
+        _FILE_CACHE[query] = (time.monotonic() + _FILE_CACHE_TTL, doc)
+        return dict(doc)
+    return None
+
+
+async def warm_file_details(query):
+    """Fire-and-forget lookup that only fills the cache. Never raises."""
+    try:
+        await get_file_details(query)
+    except Exception:
+        pass
 
 
 def delete_file_docs(flt, many=False):
     """Delete from the first file database (oldest first) that has a match - the same rule the
     old `col`, then `sec_col` code followed, now over every database. Returns an object with
     .deleted_count. Deleting also works on a FULL Atlas cluster."""
+    _FILE_CACHE.clear()          # a deleted file must not be served from the cache
     for collection in file_cols:
         try:
             res = collection.delete_many(flt) if many else collection.delete_one(flt)
