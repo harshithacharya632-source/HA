@@ -1,16 +1,21 @@
-
-
 import asyncio
 import time
 from concurrent.futures import ThreadPoolExecutor
 import pymongo
 from info import OTHER_DB_URI, DATABASE_NAME
+from database.swr_cache import refresh_in_background
 from pyrogram import enums
 import logging
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.ERROR)
 
-myclient = pymongo.MongoClient(OTHER_DB_URI)
+myclient = pymongo.MongoClient(
+    OTHER_DB_URI,
+    serverSelectionTimeoutMS=10000,
+    connectTimeoutMS=10000,
+    maxIdleTimeMS=120000,     # idle connections are replaced by fresh ones in the background
+    minPoolSize=1,
+)
 mydb = myclient[DATABASE_NAME]
 
 # SPEED FIX: get_filters() runs on EVERY group message (to look for a manual filter) and used to
@@ -75,10 +80,24 @@ def _get_filters_blocking(group_id):
     return texts
 
 
+def _refresh_filters(key, group_id, before):
+    def _store(texts):
+        # only if add_filter / delete_filter / del_all did not clear this entry meanwhile
+        if _FILTERS_CACHE.get(key) is before:
+            _FILTERS_CACHE[key] = (time.time(), texts)
+    refresh_in_background(
+        ("filters", key),
+        lambda: asyncio.get_running_loop().run_in_executor(_FILTERS_POOL, _get_filters_blocking, group_id),
+        _store,
+    )
+
+
 async def get_filters(group_id):
     key = str(group_id)
     hit = _FILTERS_CACHE.get(key)
-    if hit and time.time() - hit[0] < _FILTERS_TTL:
+    if hit:
+        if time.time() - hit[0] >= _FILTERS_TTL:
+            _refresh_filters(key, group_id, hit)     # out of date: use it now, refresh quietly
         return list(hit[1])
     texts = await asyncio.get_running_loop().run_in_executor(_FILTERS_POOL, _get_filters_blocking, group_id)
     if len(_FILTERS_CACHE) > 2000:
