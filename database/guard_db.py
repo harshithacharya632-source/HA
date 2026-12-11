@@ -7,8 +7,17 @@ from concurrent.futures import ThreadPoolExecutor
 import pymongo
 from datetime import datetime
 from info import OTHER_DB_URI, DATABASE_NAME
+from database.swr_cache import refresh_in_background
 
-myclient = pymongo.MongoClient(OTHER_DB_URI)
+# maxIdleTimeMS / minPoolSize: a connection that sat idle is closed and replaced by a fresh one in
+# the background, so the next message never has to use a half-dead connection.
+myclient = pymongo.MongoClient(
+    OTHER_DB_URI,
+    serverSelectionTimeoutMS=10000,
+    connectTimeoutMS=10000,
+    maxIdleTimeMS=120000,
+    minPoolSize=1,
+)
 mydb     = myclient[DATABASE_NAME]
 
 guard_settings_col = mydb["guard_settings"]
@@ -45,12 +54,26 @@ def _default_settings(chat_id):
     }
 
 
+async def _load_settings(chat_id: int) -> dict:
+    doc = await _in_thread(guard_settings_col.find_one, {"chat_id": chat_id})
+    return doc if doc else _default_settings(chat_id)
+
+
+def _refresh_settings(chat_id: int, before):
+    def _store(result):
+        # only if nobody changed / cleared this entry while we were loading
+        if _SETTINGS_CACHE.get(chat_id) is before:
+            _SETTINGS_CACHE[chat_id] = (time.time(), result)
+    refresh_in_background(("guard_settings", chat_id), lambda: _load_settings(chat_id), _store)
+
+
 async def get_settings(chat_id: int) -> dict:
     hit = _SETTINGS_CACHE.get(chat_id)
-    if hit and time.time() - hit[0] < _SETTINGS_TTL:
+    if hit:
+        if time.time() - hit[0] >= _SETTINGS_TTL:
+            _refresh_settings(chat_id, hit)      # out of date: use it now, refresh quietly
         return copy.deepcopy(hit[1])
-    doc = await _in_thread(guard_settings_col.find_one, {"chat_id": chat_id})
-    result = doc if doc else _default_settings(chat_id)
+    result = await _load_settings(chat_id)
     if len(_SETTINGS_CACHE) > 2000:
         _SETTINGS_CACHE.clear()
     _SETTINGS_CACHE[chat_id] = (time.time(), result)
@@ -77,14 +100,27 @@ _PENDING_CACHE = {}
 _PENDING_TTL = 300
 
 
-async def get_pending_chats(admin_id: int) -> list:
-    hit = _PENDING_CACHE.get(admin_id)
-    if hit and time.time() - hit[0] < _PENDING_TTL:
-        return copy.deepcopy(hit[1])
-    docs = await _in_thread(lambda: list(guard_settings_col.find({
+def _load_pending(admin_id: int):
+    return _in_thread(lambda: list(guard_settings_col.find({
         "_pending_admin": admin_id,
         "_pending_field": {"$exists": True, "$ne": None}
     })))
+
+
+def _refresh_pending(admin_id: int, before):
+    def _store(docs):
+        if _PENDING_CACHE.get(admin_id) is before:
+            _PENDING_CACHE[admin_id] = (time.time(), docs)
+    refresh_in_background(("guard_pending", admin_id), lambda: _load_pending(admin_id), _store)
+
+
+async def get_pending_chats(admin_id: int) -> list:
+    hit = _PENDING_CACHE.get(admin_id)
+    if hit:
+        if time.time() - hit[0] >= _PENDING_TTL:
+            _refresh_pending(admin_id, hit)      # out of date: use it now, refresh quietly
+        return copy.deepcopy(hit[1])
+    docs = await _load_pending(admin_id)
     if len(_PENDING_CACHE) > 20000:
         _PENDING_CACHE.clear()
     _PENDING_CACHE[admin_id] = (time.time(), docs)
