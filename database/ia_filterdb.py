@@ -102,6 +102,9 @@ def create_lookup_indexes():
             try:
                 collection.create_index(keys, background=True)
             except Exception as e:
+                # 85 / 86 = the same index already exists under another name (e.g. "..._autocreated"): that is all we wanted
+                if getattr(e, "code", None) in (85, 86):
+                    continue
                 print(f"[files] could not create index {keys} on {collection.full_name}: {e}")
     print("[files] lookup indexes ready (file_id, file_name+file_size)")
 
