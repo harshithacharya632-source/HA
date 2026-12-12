@@ -834,22 +834,37 @@ _MODE_KEY = "own_shortener_mode"
 _mode_cache = {"v": None, "t": 0.0}
 
 
-async def get_mode():
-    """'auto' | 'on' | 'off'  (saved in MongoDB by /own_shortener, cached for 20 seconds)."""
-    if _mode_cache["v"] and time.time() - _mode_cache["t"] < 20:
-        return _mode_cache["v"]
+async def _read_mode():
     mode = DEFAULT_MODE
     try:
         from database.users_chats_db import db
         from utils import temp
         if temp.ME:
-            mode = await db.get_bot_setting(temp.ME, _MODE_KEY, DEFAULT_MODE)
+            mode = await asyncio.wait_for(db.get_bot_setting(temp.ME, _MODE_KEY, DEFAULT_MODE), timeout=2.5)
     except Exception as e:
-        logger.warning(f"[OWN-SHORT] could not read the saved mode, using {DEFAULT_MODE}: {e}")
+        logger.warning(f"[OWN-SHORT] could not read the saved mode, using the last known one: {e}")
+        mode = _mode_cache["v"] or DEFAULT_MODE
     if mode not in ("auto", "on", "off"):
         mode = DEFAULT_MODE
-    _mode_cache.update(v=mode, t=time.time())
+    _mode_cache.update(v=mode, t=time.time(), busy=False)
     return mode
+
+
+async def get_mode():
+    """'auto' | 'on' | 'off'  (saved in MongoDB by /own_shortener).
+    SPEED FIX: this is asked for EVERY verification link. Every 20 s the saved value used to be read from
+    MongoDB while the user waited (and a slow database made that wait long). Now the last known value is
+    answered at once and refreshed in the background; only the very first call after a restart reads it
+    (at most 2.5 s)."""
+    if _mode_cache["v"]:
+        if time.time() - _mode_cache["t"] >= 20 and not _mode_cache.get("busy"):
+            _mode_cache["busy"] = True
+            try:
+                asyncio.get_running_loop().create_task(_read_mode())
+            except RuntimeError:
+                _mode_cache["busy"] = False
+        return _mode_cache["v"]
+    return await _read_mode()
 
 
 async def set_mode(mode):
