@@ -391,48 +391,70 @@ class _MultiCollection:
 
     # ── locating records ────────────────────────────────────────────────────
     async def _in_newer(self, doc, i):
-        """True when a NEWER cluster already holds this record (that copy is the real one)."""
+        """True when a NEWER cluster already holds this record (that copy is the real one).
+        SPEED FIX: the newer clusters are asked at the same time, not one after the other."""
         if i >= self.top:
             return False
         kv = doc.get(self.key_field) if self.key_field else None
-        for j in range(self.top, i, -1):
+
+        async def check(j):
             if kv is not None and j != self.top:
                 ks = await self._keyset(j)
                 if ks is not None:
                     try:
                         if kv not in ks:
-                            continue
+                            return False
                     except TypeError:
                         pass
             conds = [{"_id": doc["_id"]}]
             if kv is not None and self.key_field != "_id":
                 conds.append({self.key_field: kv})
             try:
-                if await self.cols[j].find_one({"$or": conds}, {"_id": 1}) is not None:
-                    return True
+                return await self.cols[j].find_one({"$or": conds}, {"_id": 1}) is not None
             except Exception as e:
                 logger.warning(f"[db] {self.name}: read on cluster #{j + 1} failed: {e}")
-        return False
+                return False
+
+        return any(await asyncio.gather(*[check(j) for j in range(self.top, i, -1)]))
 
     async def _locate(self, flt):
-        """(cluster index, whole document) of the real record matching flt, else (None, None)."""
-        last_err, answered = None, False
-        for i in range(self.top, -1, -1):
+        """(cluster index, whole document) of the real record matching flt, else (None, None).
+
+        SPEED FIX: every cluster that may hold the record is asked AT THE SAME TIME instead of one after
+        the other. A user who is stored in no cluster (a free user's premium / login lookups) used to cost
+        one network round trip PER CLUSTER in a row; now it costs one. The answer is chosen exactly as
+        before - newest cluster first - and as soon as the newest clusters have answered the older ones
+        are not waited for (a record found in the newest cluster is returned without waiting for the rest)."""
+        async def ask(i):
             if not await self._may_have(i, flt):
-                answered = True
-                continue
+                return i, "skip", None
             try:
-                doc = await self.cols[i].find_one(flt)
+                return i, "ok", await self.cols[i].find_one(flt)
             except Exception as e:
-                last_err = e
-                logger.warning(f"[db] {self.name}: read on cluster #{i + 1} failed: {e}")
-                continue
-            answered = True
-            if doc is None:
-                continue
-            if await self._in_newer(doc, i):
-                return None, None              # newer copy exists (and does not match) -> no match
-            return i, doc
+                return i, "err", e
+
+        tasks = [asyncio.ensure_future(ask(i)) for i in range(self.top, -1, -1)]   # newest first
+        last_err, answered = None, False
+        try:
+            for task in tasks:
+                i, status, val = await task
+                if status == "skip":
+                    answered = True
+                    continue
+                if status == "err":
+                    last_err = val
+                    logger.warning(f"[db] {self.name}: read on cluster #{i + 1} failed: {val}")
+                    continue
+                answered = True
+                if val is None:
+                    continue
+                if await self._in_newer(val, i):
+                    return None, None              # newer copy exists (and does not match) -> no match
+                return i, val
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
         if not answered and last_err is not None:
             raise last_err
         return None, None
@@ -792,6 +814,50 @@ class Database(PremiumShareMixin):
                 except Exception as e:
                     logger.warning(f"[db] index {coll}.{field} on cluster #{i + 1} not created: {e}")
         logger.info("[db] speed indexes checked")
+
+    async def warm_premium_cache(self):
+        """SPEED FIX: after a restart the premium answer of every user was unknown, so the FIRST click of
+        each premium user went to the databases. The users whose plan is active right now are loaded once
+        at start-up, so their first click is instant too. Same cache entries a normal lookup would store;
+        any premium change still clears the cache, as before."""
+        now = datetime.datetime.now()
+        n = 0
+        async for d in self.users.find({"expiry_time": {"$gt": now}}):
+            exp, uid = d.get("expiry_time"), d.get("id")
+            if uid is None or not isinstance(exp, datetime.datetime) or exp <= now:
+                continue
+            try:
+                key = int(uid)
+            except (TypeError, ValueError):
+                key = uid
+            left = (exp - now).total_seconds()
+            t = time.monotonic()
+            self._prem_cache.setdefault(key, (t + max(0.0, min(self.PREMIUM_CACHE_YES, left)), True, t + left))
+            n += 1
+        print(f"[db] premium cache warmed with {n} active premium user(s)")
+
+    async def warm_up(self):
+        """Runs once, in the background, right after start-up (never blocks it, never raises): opens the
+        connection to every database cluster, loads the active premium users, and starts reading the key
+        lists of the older clusters - so the first real user after a restart does not pay for all of it."""
+        t0 = time.monotonic()
+        try:
+            await asyncio.gather(*[c.admin.command("ping") for c in self._clients], return_exceptions=True)
+        except Exception as e:
+            logger.warning(f"[db] warm-up ping failed: {e}")
+        try:
+            await self.warm_premium_cache()
+        except Exception as e:
+            logger.warning(f"[db] could not warm the premium cache: {e}")
+        try:
+            if isinstance(self.db, _MultiDatabase):
+                for name in ("uersz", "premium_logins", "users", "groups"):
+                    coll = self.db[name]
+                    for i in range(coll.top):
+                        await coll._keyset(i)      # starts the background read, returns at once
+        except Exception as e:
+            logger.warning(f"[db] could not start the key lists: {e}")
+        logger.info(f"[db] warm-up finished in {time.monotonic() - t0:.1f}s")
 
     async def _safe_find_one(self, collection, filter_query, projection=None):
         """find_one wrapped so a transient replica-set election (no primary
