@@ -608,6 +608,9 @@ async def get_clone_shortlink(link, url, api):
     return link
 
 
+SHORTLINK_TIMEOUT = 4
+
+
 async def get_shortlink(chat_id, link):
     settings = await get_settings(chat_id)
     if 'shortlink' in settings.keys():
@@ -626,7 +629,7 @@ async def get_shortlink(chat_id, link):
             "link": link,
         }
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=SHORTLINK_TIMEOUT)) as session:
                 async with session.get(url, params=params, raise_for_status=True, ssl=False) as response:
                     data = await response.text()
                     return data
@@ -634,9 +637,16 @@ async def get_shortlink(chat_id, link):
             logger.error(e)
             return link
     else:
-        shortzy = Shortzy(api_key=API, base_site=URL)
-        link = await shortzy.convert(link)
-        return link
+        # SPEED FIX: the shortzy library has NO time limit on its HTTP call (aiohttp's default is 5 MINUTES)
+        # and raises when the shortener is down - so a slow shortener froze this user's request for
+        # minutes, and a failing one ended it with no reply at all. After SHORTLINK_TIMEOUT seconds (or on
+        # any error) the plain Telegram link is returned, the same fallback the shareus branch above uses.
+        try:
+            shortzy = Shortzy(api_key=API, base_site=URL)
+            return await asyncio.wait_for(shortzy.convert(link), timeout=SHORTLINK_TIMEOUT)
+        except Exception as e:
+            logger.warning(f"[shortlink] {URL} did not answer in {SHORTLINK_TIMEOUT}s or failed ({type(e).__name__}: {e}) - sending the direct link")
+            return link
 
 
 async def get_tutorial(chat_id):
@@ -779,6 +789,18 @@ def _relax_bypass_check_for_own_link(user_id, token):
 
 
 async def get_token(bot, userid, link, pending_data=None):
+    # Same function as before, only timed: if building the verification link ever takes more than
+    # 1.5 s the Koyeb log shows a "[slow-verify-link]" line, so the slow step can be found.
+    _t0 = time.monotonic()
+    try:
+        return await _get_token(bot, userid, link, pending_data)
+    finally:
+        _d = time.monotonic() - _t0
+        if _d > 1.5:
+            logger.warning(f"[slow-verify-link] user={userid} building the verification link took {_d:.1f}s")
+
+
+async def _get_token(bot, userid, link, pending_data=None):
     user = _Uid(await _register_user(bot, userid))
     if pending_data:
         PENDING[user.id] = pending_data
@@ -841,6 +863,14 @@ async def verify_user(bot, userid, token):
     return PENDING.pop(user.id, None)
 
 
+# SPEED FIX: a user who is NOT verified today used to cost a database read (every database cluster was
+# searched) on EVERY file click, because only "verified" answers were remembered. "Not verified" is now
+# remembered for a short time too. It is safe: verify_user() writes VERIFIED[...] first, and that is checked
+# before this cache, so a user who has just verified is recognised at once.
+_NOT_VERIFIED_UNTIL = {}
+_NOT_VERIFIED_TTL = 30
+
+
 async def check_verification(bot, userid):
     today = date.today()
     try:
@@ -850,6 +880,8 @@ async def check_verification(bot, userid):
     # SPEED FIX: answer from memory first - a user verified today needs no Telegram / database call.
     if uid is not None and uid in VERIFIED and VERIFIED[uid] >= str(today):
         return True
+    if uid is not None and uid not in VERIFIED and _NOT_VERIFIED_UNTIL.get(uid, 0) > time.monotonic():
+        return False
     user = _Uid(await _register_user(bot, userid))
     if user.id in VERIFIED.keys():
         EXP = VERIFIED[user.id]
@@ -867,6 +899,10 @@ async def check_verification(bot, userid):
             return True
     except Exception as e:
         logger.warning(f"[VERIFY] DB fallback check failed for {user.id}: {e}")
+        return False
+    if len(_NOT_VERIFIED_UNTIL) > 50000:
+        _NOT_VERIFIED_UNTIL.clear()
+    _NOT_VERIFIED_UNTIL[user.id] = time.monotonic() + _NOT_VERIFIED_TTL
     return False
 
 # ================== [PREMIUM FEATURE GATE] ==================
