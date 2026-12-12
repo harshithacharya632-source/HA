@@ -14,6 +14,12 @@ from database.extra_dbs import extra_db_uris, is_full_error, is_down_error, host
 # (get_settings on each button click, etc.) -> all buttons "hang" 5-10s.
 DB_EXECUTOR = ThreadPoolExecutor(max_workers=32, thread_name_prefix="mongo")
 
+# SPEED FIX: file indexing (save_file - one duplicate check + insert per file, a whole channel's worth at a
+# time), searches and stats all share DB_EXECUTOR. While a burst of files was being saved, a user's click
+# on a file had to wait in the SAME queue for a free thread (seconds). Looking a file up for a user now has
+# a thread pool of its own, so it is never queued behind indexing or searching.
+LOOKUP_EXECUTOR = ThreadPoolExecutor(max_workers=16, thread_name_prefix="file-lookup")
+
 # First Database For File Saving 
 client = MongoClient(FILE_DB_URI, serverSelectionTimeoutMS=5000, connectTimeoutMS=5000)
 db = client[DATABASE_NAME]
@@ -651,10 +657,10 @@ async def get_file_details(query):
         return dict(hit[1])
     loop = asyncio.get_running_loop()
     if len(file_cols) == 1:
-        doc = await loop.run_in_executor(DB_EXECUTOR, _lookup_one, file_cols[0], query)
+        doc = await loop.run_in_executor(LOOKUP_EXECUTOR, _lookup_one, file_cols[0], query)
     else:
         results = await asyncio.gather(
-            *[loop.run_in_executor(DB_EXECUTOR, _lookup_one, c, query) for c in file_cols],
+            *[loop.run_in_executor(LOOKUP_EXECUTOR, _lookup_one, c, query) for c in file_cols],
             return_exceptions=True
         )
         doc = None
