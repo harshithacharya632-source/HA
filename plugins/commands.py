@@ -1000,7 +1000,21 @@ async def start(client, message):
             expire_later(1200, edit_msg=k, edit_text=_DELETED_TXT)
             return
     user = message.from_user.id
-    files_ = await get_file_details(file_id)           
+    # SPEED FIX: the file lookup, the premium check and the "verified today?" check do not depend on each
+    # other, but they ran one after another (each one possibly walking several database clusters). They now
+    # run together, so a free user waits for the slowest one instead of the sum of all of them.
+    _t_start = time.monotonic()
+    _jobs = [get_file_details(file_id), db.has_premium_access(user)]
+    if VERIFY == True:
+        _jobs.append(check_verification(client, user))
+    _res = await asyncio.gather(*_jobs, return_exceptions=True)
+    for _r in _res[:2]:                      # file lookup / premium check failing is an error, as before
+        if isinstance(_r, BaseException):
+            raise _r
+    files_ = _res[0]                         # (the extra verification check is only a warm-up: its errors are ignored here)
+    _t_lookup = time.monotonic() - _t_start
+    if _t_lookup > 1.5:
+        logger.warning(f"[slow-start] user={user} file lookup + premium + verification checks took {_t_lookup:.1f}s")
     if not files_:
         try:
             pre, file_id = ((base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))).decode("ascii")).split("_", 1)
