@@ -1015,16 +1015,35 @@ async def start(client, message):
     _t_start = time.monotonic()
     _tm = {}
     _jobs = [_timed_job("file", get_file_details(file_id), _tm), _timed_job("premium", db.has_premium_access(user), _tm)]
+    # DELIVERY-SPEED FIX: the "verified today?" check used to be part of this gather, so EVERY file
+    # (premium users too, who never need it) waited for the slowest of the three - the Koyeb log showed
+    # file=0.0s premium=0.0s verified=10-15s. It now runs next to them as its own task and is only
+    # awaited (see _verified below) by a free user who actually needs the answer.
+    _verify_task = None
     if VERIFY == True:
-        _jobs.append(_timed_job("verified", check_verification(client, user), _tm))
+        _verify_task = asyncio.ensure_future(_timed_job("verified", check_verification(client, user), _tm))
+        _verify_task.add_done_callback(lambda t: t.cancelled() or t.exception())   # never "exception was never retrieved"
     _res = await asyncio.gather(*_jobs, return_exceptions=True)
     for _r in _res[:2]:                      # file lookup / premium check failing is an error, as before
         if isinstance(_r, BaseException):
             raise _r
-    files_ = _res[0]                         # (the extra verification check is only a warm-up: its errors are ignored here)
+    files_ = _res[0]
     _t_lookup = time.monotonic() - _t_start
     if _t_lookup > 1.5:
-        logger.warning(f"[slow-start] user={user} took {_t_lookup:.1f}s -> " + ", ".join(f"{k}={v:.1f}s" for k, v in _tm.items()) + " (file / premium / verified)")
+        logger.warning(f"[slow-start] user={user} took {_t_lookup:.1f}s -> " + ", ".join(f"{k}={v:.1f}s" for k, v in _tm.items()) + " (file / premium)")
+
+    async def _verified():
+        """True when the user is verified today. Uses the check that is already running; if that one
+        failed, asks again (so a real database error surfaces exactly as before)."""
+        if _verify_task is not None:
+            try:
+                return await _verify_task
+            except Exception:
+                pass
+            finally:
+                if _tm.get("verified", 0) > 1.5:
+                    logger.warning(f"[slow-verify] user={user} the verified-today check took {_tm['verified']:.1f}s")
+        return await check_verification(client, user)
     if not files_:
         try:
             pre, file_id = ((base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))).decode("ascii")).split("_", 1)
@@ -1033,7 +1052,7 @@ async def start(client, message):
             return await message.reply_text("<b>❌ File not found or link is invalid. Please get a fresh link.</b>")
         try:
             if not await db.has_premium_access(message.from_user.id):
-                if not await check_verification(client, message.from_user.id) and VERIFY == True:
+                if VERIFY == True and not await _verified():
                     btn = [[
                         InlineKeyboardButton("ᴠᴇʀɪғʏ", url=await get_token(client, message.from_user.id, f"https://telegram.me/{temp.U_NAME}?start=", pending_data=(f"{pre}_{file_id}" if pre else file_id)))
                     ],[
@@ -1087,7 +1106,7 @@ async def start(client, message):
     if f_caption is None:
         f_caption = f"{' '.join(filter(lambda x: not x.startswith('[') and not x.startswith('@'), files['file_name'].split()))}"
     if not await db.has_premium_access(message.from_user.id):
-        if not await check_verification(client, message.from_user.id) and VERIFY == True:
+        if VERIFY == True and not await _verified():
             btn = [[
                 InlineKeyboardButton("ᴠᴇʀɪғʏ", url=await get_token(client, message.from_user.id, f"https://telegram.me/{temp.U_NAME}?start=", pending_data=(f"{pre}_{file_id}" if pre else file_id)))
             ],[
