@@ -98,6 +98,9 @@ async def start():
     asyncio.create_task(db.ensure_speed_indexes())
     # SPEED FIX: connect every cluster, load active premium users and old-cluster key lists in the background
     asyncio.create_task(db.warm_up())
+    # DELIVERY-SPEED FIX: load everyone who is verified today into memory (no per-click database read)
+    from utils import warm_verified_cache
+    asyncio.create_task(warm_verified_cache())
     b_users, b_chats = await db.get_banned()
     temp.BANNED_USERS = b_users
     temp.BANNED_CHATS = b_chats
