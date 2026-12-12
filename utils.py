@@ -870,6 +870,50 @@ async def verify_user(bot, userid, token):
 _NOT_VERIFIED_UNTIL = {}
 _NOT_VERIFIED_TTL = 30
 
+# DELIVERY-SPEED FIX: after a restart VERIFIED is empty, so every user's first "verified today?" check
+# (and every check of a user who is NOT verified) went to the database - in the Koyeb log that single
+# read took 10-15 s and held up the file. warm_verified_cache() loads everyone who is verified today ONCE
+# at start-up. verify_user() is the only code that ever verifies someone and it updates VERIFIED first,
+# so once that load has finished COMPLETELY (every database answered) a user who is missing from VERIFIED
+# is simply not verified - no database read. If any database failed during the load the flag stays False
+# and the old per-user database check is used, exactly as before.
+_VERIFIED_WARM = False
+
+
+async def warm_verified_cache():
+    global _VERIFIED_WARM
+    t0 = time.monotonic()
+    today = str(date.today())
+    complete = True
+    n = 0
+    try:
+        if getattr(db, "pool", None) is not None:      # several databases: ask each one directly
+            cols = list(db.users.cols)
+        else:
+            cols = [db.users]
+        for i, c in enumerate(cols):
+            try:
+                async for d in c.find({"verified_until": {"$gte": today}}, {"id": 1, "verified_until": 1}):
+                    try:
+                        uid = int(d.get("id"))
+                    except (TypeError, ValueError):
+                        continue
+                    exp = str(d.get("verified_until") or "")
+                    if exp >= today:
+                        if VERIFIED.get(uid, "") < exp:
+                            VERIFIED[uid] = exp
+                        n += 1
+            except Exception as e:
+                complete = False
+                logger.warning(f"[VERIFY] could not preload verified users from database #{i + 1}: {e}")
+    except Exception as e:
+        complete = False
+        logger.warning(f"[VERIFY] could not preload verified users: {e}")
+    _VERIFIED_WARM = complete
+    logger.info(f"[VERIFY] {n} user(s) verified today loaded in {time.monotonic() - t0:.1f}s"
+                + ("" if complete else " - INCOMPLETE, the database is still asked per user"))
+    return n
+
 
 async def check_verification(bot, userid):
     today = date.today()
@@ -891,6 +935,9 @@ async def check_verification(bot, userid):
             return True
         else:
             return False
+    if _VERIFIED_WARM:
+        # the start-up load already holds every user verified today (see warm_verified_cache)
+        return False
     # Not in the in-memory cache (most likely the bot restarted and lost it) —
     # fall back to the persistent DB record before concluding "not verified".
     try:
