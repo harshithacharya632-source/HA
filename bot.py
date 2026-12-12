@@ -96,6 +96,8 @@ async def start():
         #asyncio.create_task(ping_server())
     # SPEED FIX: make sure user / premium lookups use an index (background, never blocks startup)
     asyncio.create_task(db.ensure_speed_indexes())
+    # SPEED FIX: connect every cluster, load active premium users and old-cluster key lists in the background
+    asyncio.create_task(db.warm_up())
     b_users, b_chats = await db.get_banned()
     temp.BANNED_USERS = b_users
     temp.BANNED_CHATS = b_chats
