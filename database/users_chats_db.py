@@ -275,6 +275,9 @@ class _MultiCollection:
         self._keys = [None] * self.n          # per OLD cluster: set of key values it holds
         self._keys_try = [0.0] * self.n
         self._lock = asyncio.Lock()
+        self._loading = [False] * self.n      # a background key scan of this cluster is running
+        self._pending = [set() for _ in range(self.n)]   # keys written while that scan runs
+        self._discard = [False] * self.n      # something unknown was written meanwhile -> drop the scan
 
     def __getattr__(self, item):
         if item.startswith("_") or item in ("name", "cols", "pool", "n", "top", "key_field",
@@ -295,30 +298,45 @@ class _MultiCollection:
             return None                        # the newest cluster is always asked directly
         if self._keys[i] is not None:
             return self._keys[i]
-        async with self._lock:
-            if self._keys[i] is not None:
-                return self._keys[i]
-            if time.monotonic() - self._keys_try[i] < 60:
-                return None
+        # SPEED FIX (the "bot answers after 1 minute" stall): the list of every key of an OLD cluster
+        # used to be read HERE, under a lock, so every lookup on this collection - every /start, every
+        # file click, every verification check - waited until the whole old cluster had been read
+        # (tens of seconds on a big users collection). That happened after every restart AND again after
+        # each new record was written to a cluster that is not the newest one. Now the list is read in
+        # the BACKGROUND; until it is ready the answer is "unknown" and the caller simply asks the
+        # cluster directly (one normal round trip), exactly as _may_have() already does for "unknown".
+        if not self._loading[i] and time.monotonic() - self._keys_try[i] >= 60:
             self._keys_try[i] = time.monotonic()
-            try:
-                proj = {self.key_field: 1}
-                if self.key_field != "_id":
-                    proj["_id"] = 0
-                keys = set()
-                async for d in self.cols[i].find({}, proj):
-                    v = d.get(self.key_field)
-                    if v is not None:
-                        try:
-                            keys.add(v)
-                        except TypeError:
-                            pass
+            self._loading[i] = True
+            self._pending[i] = set()
+            self._discard[i] = False
+            asyncio.ensure_future(self._load_keys(i))
+        return None
+
+    async def _load_keys(self, i):
+        keys = set()
+        try:
+            proj = {self.key_field: 1}
+            if self.key_field != "_id":
+                proj["_id"] = 0
+            async for d in self.cols[i].find({}, proj):
+                v = d.get(self.key_field)
+                if v is not None:
+                    try:
+                        keys.add(v)
+                    except TypeError:
+                        pass
+            if self._discard[i]:
+                logger.info(f"[db] {self.name}: key list of cluster #{i + 1} dropped (a record changed during the scan) - retried later")
+            else:
+                keys |= self._pending[i]       # records written while the scan was running
                 self._keys[i] = keys
                 print(f"[db] {self.name}: {len(keys)} records on cluster #{i + 1} (older cluster, read as fallback)")
-            except Exception as e:
-                logger.warning(f"[db] {self.name}: could not list records of cluster #{i + 1}: {e}")
-                return None
-        return self._keys[i]
+        except Exception as e:
+            logger.warning(f"[db] {self.name}: could not list records of cluster #{i + 1}: {e}")
+        finally:
+            self._loading[i] = False
+            self._pending[i] = set()
 
     async def _may_have(self, i, flt):
         k = self._simple_key(flt)
@@ -333,10 +351,43 @@ class _MultiCollection:
             return True
 
     def _invalidate(self, i):
-        """Something was written into an OLD cluster -> forget its cached key list."""
-        if i != self.top and self._keys[i] is not None:
+        """Something unknown was written into an OLD cluster -> forget its key list (read again in the background)."""
+        if i == self.top:
+            return
+        if self._keys[i] is not None:
             self._keys[i] = None
             self._keys_try[i] = 0.0
+        if self._loading[i]:
+            self._discard[i] = True
+
+    def _note_key(self, i, value):
+        """A record with this key was written into cluster i. SPEED FIX: keep that cluster's key list
+        correct right away instead of throwing it away (throwing it away meant reading the whole old
+        cluster again)."""
+        if i == self.top or self.key_field is None:
+            return
+        if value is None:
+            return self._invalidate(i)
+        try:
+            if self._keys[i] is not None:
+                self._keys[i].add(value)
+            if self._loading[i]:
+                self._pending[i].add(value)
+        except TypeError:
+            self._invalidate(i)
+
+    def _upsert_key(self, flt, update):
+        """Key value of a record that an upsert has just created (None = cannot tell)."""
+        if not self.key_field:
+            return None
+        if isinstance(flt, dict) and self.key_field in flt and not isinstance(flt[self.key_field], (dict, list)):
+            return flt[self.key_field]
+        if isinstance(update, dict):
+            for op in ("$set", "$setOnInsert"):
+                v = (update.get(op) or {}).get(self.key_field)
+                if v is not None:
+                    return v
+        return None
 
     # ── locating records ────────────────────────────────────────────────────
     async def _in_newer(self, doc, i):
@@ -488,7 +539,7 @@ class _MultiCollection:
             try:
                 res = await self.cols[t].insert_one(doc, *args, **kwargs)
                 self.pool.ok(t)
-                self._invalidate(t)
+                self._note_key(t, doc.get(self.key_field) if self.key_field else None)
                 return res
             except Exception as e:
                 if _is_full_error(e) or _is_down_error(e):
@@ -505,7 +556,7 @@ class _MultiCollection:
                 res = await self.cols[t].update_one(flt, update, upsert=True, *args, **kwargs)
                 self.pool.ok(t)
                 if res.upserted_id is not None:
-                    self._invalidate(t)
+                    self._note_key(t, self._upsert_key(flt, update))
                 return res
             except Exception as e:
                 if _is_full_error(e) or _is_down_error(e):
@@ -527,7 +578,7 @@ class _MultiCollection:
                     await self.cols[t].insert_one(dict(doc))
                 except DuplicateKeyError:
                     pass
-                self._invalidate(t)
+                self._note_key(t, doc.get(self.key_field) if self.key_field else None)
                 if t < holder:
                     # moving to an OLDER cluster: the newer copy would hide the updated one -> remove it first
                     await self.cols[holder].delete_one({"_id": doc["_id"]})
@@ -989,22 +1040,32 @@ class Database(PremiumShareMixin):
     async def _premium_lookup(self, user_id):
         """-> (is_premium, seconds the answer counts as fresh, seconds it may still be used while
         it is being refreshed in the background)"""
-        user_data = await self.get_user(user_id)
-        if user_data:
-            expiry_time = user_data.get("expiry_time")
-            now = datetime.datetime.now()
-            if isinstance(expiry_time, datetime.datetime) and now <= expiry_time:
-                left = (expiry_time - now).total_seconds()
-                return True, max(0.0, min(self.PREMIUM_CACHE_YES, left)), max(0.0, left)
-            if expiry_time is not None:
-                try:
-                    await self.users.update_one({"id": user_id}, {"$set": {"expiry_time": None}})
-                except PyMongoError as e:
-                    # Only bookkeeping (marks the old plan as ended). The answer is still "no premium".
-                    logger.warning(f"[premium] could not mark premium ended for {user_id}: {e}")
-        # Not premium on their own (no plan, free trial over, or plan ended): maybe this account
-        # is logged in (/login) to somebody else's premium, which counts while that one is active.
-        linked = await self._has_linked_premium(user_id)
+        # SPEED FIX: a free user needs BOTH answers ("own plan?" and "logged in to someone's plan?").
+        # They were asked one after the other, each one walking every database cluster. They are now
+        # asked at the same time; if the user turns out to have their own plan the second one is dropped.
+        linked_task = asyncio.ensure_future(self._has_linked_premium(user_id))
+        try:
+            user_data = await self.get_user(user_id)
+            if user_data:
+                expiry_time = user_data.get("expiry_time")
+                now = datetime.datetime.now()
+                if isinstance(expiry_time, datetime.datetime) and now <= expiry_time:
+                    left = (expiry_time - now).total_seconds()
+                    return True, max(0.0, min(self.PREMIUM_CACHE_YES, left)), max(0.0, left)
+                if expiry_time is not None:
+                    try:
+                        await self.users.update_one({"id": user_id}, {"$set": {"expiry_time": None}})
+                    except PyMongoError as e:
+                        # Only bookkeeping (marks the old plan as ended). The answer is still "no premium".
+                        logger.warning(f"[premium] could not mark premium ended for {user_id}: {e}")
+            # Not premium on their own (no plan, free trial over, or plan ended): maybe this account
+            # is logged in (/login) to somebody else's premium, which counts while that one is active.
+            linked = await linked_task
+        finally:
+            if not linked_task.done():
+                linked_task.cancel()
+            elif not linked_task.cancelled():
+                linked_task.exception()          # mark as retrieved (it never raises anyway)
         if linked:
             return True, self.PREMIUM_CACHE_LINKED, self.PREMIUM_CACHE_LINKED
         return False, self.PREMIUM_CACHE_NO, self.PREMIUM_STALE_NO
