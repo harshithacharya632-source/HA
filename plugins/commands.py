@@ -259,6 +259,15 @@ async def _send_delete_notice(msg, file_id):
     expire_later(FILE_DELETE_SECONDS, [msg], k, _DELETED_AGAIN_TXT, InlineKeyboardMarkup(btn))
 
 
+async def _timed_job(name, coro, store):
+    """Runs a coroutine and remembers how long it took (used by the [slow-start] log line)."""
+    t0 = time.monotonic()
+    try:
+        return await coro
+    finally:
+        store[name] = time.monotonic() - t0
+
+
 async def _bg_log(client, chat_id, text):
     """Log-channel messages are decoration for the admin - never make the user wait for them."""
     try:
@@ -1004,9 +1013,10 @@ async def start(client, message):
     # other, but they ran one after another (each one possibly walking several database clusters). They now
     # run together, so a free user waits for the slowest one instead of the sum of all of them.
     _t_start = time.monotonic()
-    _jobs = [get_file_details(file_id), db.has_premium_access(user)]
+    _tm = {}
+    _jobs = [_timed_job("file", get_file_details(file_id), _tm), _timed_job("premium", db.has_premium_access(user), _tm)]
     if VERIFY == True:
-        _jobs.append(check_verification(client, user))
+        _jobs.append(_timed_job("verified", check_verification(client, user), _tm))
     _res = await asyncio.gather(*_jobs, return_exceptions=True)
     for _r in _res[:2]:                      # file lookup / premium check failing is an error, as before
         if isinstance(_r, BaseException):
@@ -1014,7 +1024,7 @@ async def start(client, message):
     files_ = _res[0]                         # (the extra verification check is only a warm-up: its errors are ignored here)
     _t_lookup = time.monotonic() - _t_start
     if _t_lookup > 1.5:
-        logger.warning(f"[slow-start] user={user} file lookup + premium + verification checks took {_t_lookup:.1f}s")
+        logger.warning(f"[slow-start] user={user} took {_t_lookup:.1f}s -> " + ", ".join(f"{k}={v:.1f}s" for k, v in _tm.items()) + " (file / premium / verified)")
     if not files_:
         try:
             pre, file_id = ((base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))).decode("ascii")).split("_", 1)
